@@ -1,0 +1,391 @@
+{
+  "winner": "solar_seed_agreement",
+  "agent": {
+    "model": "upstage/solar-mini-4-5",
+    "method": "mix",
+    "effort": null,
+    "cheap": {
+      "model": "upstage/solar-mini-4-5",
+      "method": "seeded",
+      "effort": null,
+      "normalize": true,
+      "max_tokens": 1200
+    },
+    "strong": {
+      "model": "openai/gpt-6.1-terra",
+      "method": "agent",
+      "effort": "low",
+      "overview": true,
+      "temporal": true,
+      "consensus": true,
+      "grounded": true
+    },
+    "rule": "agreement"
+  },
+  "controls": {
+    "B2": {
+      "model": "upstage/solar-mini-4-5",
+      "method": "mix_fixed",
+      "effort": null,
+      "cheap": {
+        "model": "upstage/solar-mini-4-5",
+        "method": "fixed",
+        "effort": null,
+        "rag": true,
+        "grounded": true,
+        "normalize": true,
+        "max_tokens": 1200
+      },
+      "strong": {
+        "model": "openai/gpt-6.1-terra",
+        "method": "fixed",
+        "effort": "low",
+        "rag": true,
+        "grounded": true,
+        "normalize": false,
+        "max_tokens": 1800
+      },
+      "rule": "agreement"
+    },
+    "fixed_overview": {
+      "model": "upstage/solar-mini-4-5",
+      "method": "mix_fixed",
+      "effort": null,
+      "cheap": {
+        "model": "upstage/solar-mini-4-5",
+        "method": "fixed_overview",
+        "effort": null,
+        "rag": true,
+        "grounded": true,
+        "normalize": true,
+        "max_tokens": 1200,
+        "consensus": true
+      },
+      "strong": {
+        "model": "openai/gpt-6.1-terra",
+        "method": "fixed_overview",
+        "effort": "low",
+        "rag": true,
+        "grounded": true,
+        "normalize": false,
+        "max_tokens": 1800,
+        "consensus": true
+      },
+      "rule": "agreement"
+    },
+    "strong": {
+      "model": "openai/gpt-6.1-terra",
+      "method": "agent",
+      "effort": "low",
+      "overview": true,
+      "temporal": true,
+      "consensus": true,
+      "grounded": true
+    },
+    "strong_B2": {
+      "model": "openai/gpt-6.1-terra",
+      "method": "fixed",
+      "effort": "low",
+      "rag": true,
+      "grounded": true,
+      "normalize": false,
+      "max_tokens": 1800
+    },
+    "legacy_B2": {
+      "model": "openai/gpt-4.1-mini",
+      "method": "fixed",
+      "effort": null,
+      "rag": true
+    },
+    "cheap_only": {
+      "model": "upstage/solar-mini-4-5",
+      "method": "seeded",
+      "effort": null,
+      "normalize": true,
+      "max_tokens": 1200
+    },
+    "cheap_only_B2": {
+      "model": "upstage/solar-mini-4-5",
+      "method": "fixed",
+      "effort": null,
+      "rag": true,
+      "grounded": true,
+      "normalize": true,
+      "max_tokens": 1200
+    }
+  },
+  "sources": {
+    "data.py": "772912dc0c9e2b2fad9b6c689b35de24a071a0fa61e863bc79e2cba3b0a2e1f6",
+    "agent.py": "6b59341ab523a9f73f49469c0b0c36331837b5896f1c1df52d5fa787ad056dbd",
+    "api.py": "e4edf4e102e98f8a05696289a7511c95c1f23239d4d61989141ae9e168e01369",
+    "knowledge.json": "67abbb336a508845a078c0dc3f29d9b25119d683cf7f9dafcd4b86b40452a534",
+    "parser": "f76f8ea8ba2389ae211a107dac4a5e5f1ef11f02642e5362f6aa644a88d12a5d"
+  },
+  "eligible": true,
+  "repeats": 2,
+  "holdout_panel": "01b43536dc10e8d595f3f7767cc1d3d29808f7aa5ab55ac1a77652df787b2fe6",
+  "secondary_panel": "25b8576d68d042d1d33ee3ec6626c695048a7f54c83faea4e1d66ec64f879f8a",
+  "code": {
+    "run.py": "505ad60340d23649fb0f38a9a8926e32aa4eae8712b6a54c075ec8b2eea60ca6",
+    "cheap.py": "884580bacce3198fca3b6b9fa62256c65f712468b902f092debf2048d316ff84",
+    "frontier.py": "b9e2ee55b77c8eb8e39f72a2ae8f3a2c12dce7333f25204f7f2f8949d8e6d6ab",
+    "api.py": "e4edf4e102e98f8a05696289a7511c95c1f23239d4d61989141ae9e168e01369",
+    "cheap_routes.py": "2a250cc74691c477fcc3aec1e376c241a661eb594e4ff45997f544e686316a9f",
+    "seeded.py": "96c20899c087a7cd1a55330b11d3c0b750215c2b571051f3bd5f61259e5e3795",
+    "grounded.py": "a452dd7f817b3d3882880bc7e0a9c5db60a0a0ad1a95b4960c011381adf1640c",
+    "cascade.py": "f6ae5311fef01f28306e0806b375fbf04ef0267a127d6393e80acd8c2b4f1d6b",
+    "economy.py": "03a63ec8049732c9185c3fbdf98deee8a83b8de32b24ceddc548df806df45956",
+    "agent.py": "6b59341ab523a9f73f49469c0b0c36331837b5896f1c1df52d5fa787ad056dbd",
+    "knowledge.json": "67abbb336a508845a078c0dc3f29d9b25119d683cf7f9dafcd4b86b40452a534",
+    "data.py": "772912dc0c9e2b2fad9b6c689b35de24a071a0fa61e863bc79e2cba3b0a2e1f6",
+    "routing.py": "29a0ffa39e5140f368f9a1f590c0f29431fd75570d4e4545b0d91251ca74c066",
+    "diagnose.py": "82fa2ac082e40dd7cc1d258ad14c5bb09fe081fb0dd946ab26e06225130c22dd",
+    "formatting.py": "c8416631081385033f6c2ff36a3aff3751c5275ff441ad01137d710ee46adb1a",
+    "hybrid.py": "9d619ff6a1872c8f23b30d7ed2319b52507e551a7ebef51bfbd14422532f8093",
+    "exclusive.py": "ec3d51b7b1d36a607656cb95a3c4a818adea3521e0aac68a4c2d41bb8c54579e"
+  },
+  "prices": {
+    "openai/gpt-4.1-mini": {
+      "prompt": "0.0000004",
+      "completion": "0.0000016",
+      "web_search": "0.01",
+      "input_cache_read": "0.0000001",
+      "discount": 0
+    },
+    "openai/gpt-6.1-terra": {
+      "prompt": "0.000001",
+      "completion": "0.000005",
+      "web_search": "0.01",
+      "input_cache_read": "0.00000005",
+      "input_cache_write": "0.00000125",
+      "discount": 0,
+      "overrides": [
+        {
+          "min_prompt_tokens": 272000,
+          "prompt": "0.000002",
+          "completion": "0.0000075",
+          "input_cache_read": "0.0000001",
+          "input_cache_write": "0.0000025"
+        }
+      ]
+    },
+    "upstage/solar-mini-4-5": {
+      "prompt": "0.00000001",
+      "completion": "0.00000004",
+      "input_cache_read": "0.000000001",
+      "discount": 0.9
+    }
+  },
+  "within_quality_margin": true,
+  "at_least_validation_baselines": true,
+  "strong_name": "grounded_fusion",
+  "metrics": {
+    "mini_rich": [
+      0,
+      0.7222222222222222,
+      0.2222222222222222,
+      -0.0037953333333333333
+    ],
+    "mini_rich_resource": [
+      0,
+      0.9259259259259259,
+      0.5,
+      -0.0085088
+    ],
+    "mini_rich_agreement": [
+      0,
+      0.8888888888888888,
+      0.37037037037037035,
+      -0.0056388666666666665
+    ],
+    "g5_seed": [
+      1,
+      0.8703703703703703,
+      0.5740740740740741,
+      -0.002345675925925926
+    ],
+    "g5_seed_resource": [
+      1,
+      0.9074074074074074,
+      0.5555555555555556,
+      -0.008021990740740741
+    ],
+    "g5_seed_agreement": [
+      1,
+      0.8703703703703703,
+      0.5740740740740741,
+      -0.0045818842592592595
+    ],
+    "mid_seed": [
+      0,
+      0.8333333333333334,
+      0.5185185185185185,
+      -0.0025795416666666666
+    ],
+    "mid_seed_resource": [
+      0,
+      0.9259259259259259,
+      0.5185185185185185,
+      -0.008047717592592592
+    ],
+    "mid_seed_agreement": [
+      1,
+      0.8888888888888888,
+      0.5740740740740741,
+      -0.0047286296296296295
+    ],
+    "nano54_seed": [
+      0,
+      0.8703703703703703,
+      0.2222222222222222,
+      -0.000785275925925926
+    ],
+    "nano54_seed_resource": [
+      0,
+      0.9259259259259259,
+      0.3888888888888889,
+      -0.007481897222222222
+    ],
+    "nano54_seed_agreement": [
+      0,
+      0.8888888888888888,
+      0.2962962962962963,
+      -0.0034891694444444442
+    ],
+    "luna_seed": [
+      0,
+      0.8333333333333334,
+      0.3888888888888889,
+      -0.000327087037037037
+    ],
+    "luna_seed_resource": [
+      0,
+      0.8888888888888888,
+      0.48148148148148145,
+      -0.007328751851851852
+    ],
+    "luna_seed_agreement": [
+      0,
+      0.8518518518518519,
+      0.4444444444444444,
+      -0.0031587888888888888
+    ],
+    "terra_seed": [
+      0,
+      0.8888888888888888,
+      0.5370370370370371,
+      -0.0028444444444444446
+    ],
+    "terra_seed_resource": [
+      0,
+      0.8703703703703703,
+      0.5370370370370371,
+      -0.008150814814814814
+    ],
+    "terra_seed_agreement": [
+      0,
+      0.8888888888888888,
+      0.5370370370370371,
+      -0.004987611111111111
+    ],
+    "solar_seed": [
+      0,
+      0.7407407407407407,
+      0.4444444444444444,
+      -3.4415370370370374e-05
+    ],
+    "solar_seed_resource": [
+      1,
+      0.9259259259259259,
+      0.5555555555555556,
+      -0.007231938148148148
+    ],
+    "solar_seed_agreement": [
+      1,
+      0.8888888888888888,
+      0.6111111111111112,
+      -0.0029421494444444446
+    ],
+    "solar_rich": [
+      0,
+      0.6481481481481481,
+      0.2037037037037037,
+      -0.00014602759259259258
+    ],
+    "solar_rich_resource": [
+      0,
+      0.9259259259259259,
+      0.4444444444444444,
+      -0.007268338703703704
+    ],
+    "solar_rich_agreement": [
+      0,
+      0.8703703703703703,
+      0.4074074074074074,
+      -0.003023340925925926
+    ],
+    "solar_selective": [
+      0,
+      0.6666666666666666,
+      0.07407407407407407,
+      -4.825111111111111e-05
+    ],
+    "solar_selective_resource": [
+      0,
+      0.9259259259259259,
+      0.4444444444444444,
+      -0.007220259259259259
+    ],
+    "solar_selective_agreement": [
+      0,
+      0.8888888888888888,
+      0.2962962962962963,
+      -0.0029246103703703705
+    ],
+    "solar_unresolved": [
+      0,
+      0.6666666666666666,
+      0.24074074074074073,
+      -9.790259259259259e-05
+    ],
+    "solar_unresolved_resource": [
+      0,
+      0.9259259259259259,
+      0.4444444444444444,
+      -0.007220259259259259
+    ],
+    "solar_unresolved_agreement": [
+      0,
+      0.8888888888888888,
+      0.46296296296296297,
+      -0.002974132222222222
+    ],
+    "solar_clean_route": [
+      0,
+      0.6296296296296297,
+      0.12962962962962962,
+      -1.3212962962962963e-05
+    ],
+    "solar_clean_route_resource": [
+      0,
+      0.9259259259259259,
+      0.4444444444444444,
+      -0.007220259259259259
+    ],
+    "solar_clean_route_agreement": [
+      0,
+      0.8518518518518519,
+      0.35185185185185186,
+      -0.0029250305555555555
+    ]
+  },
+  "validation": {
+    "policy": "solar_seed_agreement",
+    "passed_quality": true,
+    "also_matches_baselines": true,
+    "ac1": 0.8888888888888888,
+    "joint": 0.6111111111111112,
+    "b2_ac1": 0.7962962962962963,
+    "mean_usd_list": 0.0029421494444444446
+  }
+}
