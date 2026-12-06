@@ -416,8 +416,8 @@ def comparisons(selected, frame, frozen):
     )
 
 
-def build(work, stage):
-    frame, ledger, prior, frozen = collect(work, stage)
+def build(work, stage, *, published=False):
+    frame, ledger, prior, frozen = collect(work, stage, published=published)
     if stage == "validation" and (work / "frozen.json").exists():
         frozen = read(work / "frozen.json")
     if stage == "holdout" and (work / "panels/transfer.json").is_file():
@@ -678,6 +678,11 @@ def build(work, stage):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
+        "--published",
+        action="store_true",
+        help="Verify and replay the published archive",
+    )
+    parser.add_argument(
         "--stage", choices=["dev", "validation", "holdout"], default="holdout"
     )
     parser.add_argument("--work", type=Path, default=Path("runs/diagnosis"))
@@ -685,7 +690,7 @@ if __name__ == "__main__":
         "--out", type=Path, default=Path("docs/incident-diagnosis/agent_v2/costs.md")
     )
     args = parser.parse_args()
-    body = build(args.work, args.stage)
+    body = build(args.work, args.stage, published=args.published)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(body)
     print(args.out)

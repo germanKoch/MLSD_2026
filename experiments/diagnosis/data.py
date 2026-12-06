@@ -218,23 +218,7 @@ def summarize_traces(frame, incident):
             else 1
         )
     )
-    parents = frame[["traceID", "spanID", "service"]].rename(
-        columns={"spanID": "parentSpanID"}
-    )
-    children = frame[
-        frame.parentSpanID.notna()
-        & ~frame.parentSpanID.str.fullmatch("0*").fillna(True)
-    ][["traceID", "parentSpanID", "service", "period"]].rename(
-        columns={"service": "peer"}
-    )
-    links = children.merge(parents, on=["traceID", "parentSpanID"], how="left")
-    unresolved = int(links.service.isna().sum())
-    edges = v1.counts_by_period(
-        links.dropna(subset=["service"]).query("peer != service"), ["service", "peer"]
-    ).to_dict("records")
-    for i, row in enumerate(edges, 1):
-        row["id"] = f"G{i:03d}"
-    edges.sort(key=lambda r: -abs(r["after"] - r["before"]))
+    edges, unresolved = v1.trace_graph(frame, 3)
     return spans, edges, unresolved
 
 
@@ -252,14 +236,11 @@ def extract(folder, incident):
 
     metrics = subset("metrics", "time")
     logs = subset("logs", "timestamp")
-    traces = subset("traces", "startTime", 1_000_000)
-    traces = traces[
-        traces.duration.ge(0)
-        & (traces.startTime + traces.duration < (origin + 300) * 1_000_000)
-    ].copy()
+    traces = v1.completed_spans(subset("traces", "startTime", 1_000_000), origin)
     metrics["time"] -= origin
     logs["second"] = logs.timestamp - origin
     traces["second"] = traces.startTime / 1_000_000 - origin
+    logs["period"] = np.where(logs.second < 0, "before", "after")
     window = {
         key: v1.window_bounds(seconds)
         for key, seconds in [
@@ -286,7 +267,6 @@ def extract(folder, incident):
     for frame, col in [(logs, "container_name"), (traces, "serviceName")]:
         distinct = {x: names.get(canonical(x)) for x in frame[col].dropna().unique()}
         frame["service"] = frame[col].map(distinct)
-        frame["period"] = np.where(frame.second < 0, "before", "after")
     records, temporal, ranking, fault = summarize_metrics(
         metrics[["time", *metric_cols]].copy(), names
     )

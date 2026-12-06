@@ -133,7 +133,7 @@ def format_observation(row):
     return f"- `{ref}` - {service}, {detail}."
 
 
-def export(work, scores_path, output):
+def export(work, scores_path, output, *, human=False):
     path = work / "blind_packets.json"
     packets, result = read(path), read(scores_path)
     rebuilt, key = build_packets(work)
@@ -141,6 +141,10 @@ def export(work, scores_path, output):
         raise ValueError("Recorded blind packets differ from the saved predictions")
     packet_hash = digest(path)
     scores = result["scores"]
+    if not human and "reviewed_blind_by_human" in result:
+        raise ValueError("Use --human-scores to keep human ratings separate")
+    if human and result.get("reviewed_blind_by_human") is not True:
+        raise ValueError("The reviewer must confirm an independent blind human review")
     if result["packet_sha256"] != packet_hash or set(scores) != set(packets):
         raise ValueError("Ratings must cover every packet in this exact blind set")
     if not result["evaluator"].strip() or any(
@@ -148,7 +152,7 @@ def export(work, scores_path, output):
     ):
         raise ValueError("Expected evaluator, rating and reason for each packet")
     lines = [
-        "# Проверка объяснений на тесте",
+        "# Ручная оценка объяснений" if human else "# Оценка объяснений ИИ на тесте",
         "",
         "Для каждой из шести тестовых групп «сервис и тип сбоя» взят случай с наименьшим обезличенным ID и первый запуск каждого метода. "
         "Оценщик получил 12 перемешанных отчётов. В каждом были диагноз, обоснование, следующие проверки и только процитированные строки телеметрии. "
@@ -165,6 +169,12 @@ def export(work, scores_path, output):
         "| Метод | Подтверждено | Частично | Не подтверждено | Нет отчёта |",
         "| --- | ---: | ---: | ---: | ---: |",
     ]
+    if not human:
+        lines[2:2] = [
+            "Здесь приведены оценки ИИ. Для независимой ручной проверки подготовлены "
+            "[слепые отчёты и бланк](human-review/README.md). Результат человека публикуется отдельно.",
+            "",
+        ]
     for method in METHODS:
         counts = Counter(
             s["grade"] for i, s in scores.items() if key[i]["method"] == method
@@ -232,13 +242,25 @@ def export(work, scores_path, output):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--scores", type=Path, help="Export after blind annotation")
-    parser.add_argument("--work", type=Path, default=RUN)
-    parser.add_argument(
-        "--out", type=Path, default=Path("docs/incident-diagnosis/explanations.md")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--scores", type=Path, help="Export the original AI evaluation")
+    group.add_argument(
+        "--human-scores", type=Path, help="Export independent human ratings"
     )
+    parser.add_argument("--work", type=Path, default=RUN)
+    parser.add_argument("--out", type=Path)
     args = parser.parse_args()
-    if args.scores:
-        export(args.work, args.scores, args.out)
+    if args.human_scores or args.scores:
+        docs = Path("docs/incident-diagnosis")
+        filename = "human-explanations.md" if args.human_scores else "explanations.md"
+        out = args.out or docs / filename
+        if args.human_scores and out.resolve() == (docs / "explanations.md").resolve():
+            parser.error("Choose a separate output for human ratings")
+        export(
+            args.work,
+            args.human_scores or args.scores,
+            out,
+            human=bool(args.human_scores),
+        )
     else:
         prepare(args.work)

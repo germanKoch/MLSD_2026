@@ -11,14 +11,17 @@ from experiments.diagnosis.run import (
     ROOT,
     config,
     fingerprint,
+    model_ids,
     panel,
     ranking,
     read,
     sample,
     save,
     sha,
+    verify_sources,
 )
 from mlsd_2026.source_versions import source_digest
+from mlsd_2026.study_stage import study_stage
 
 MODELS = {
     "nano": ("openai/gpt-5-nano", "minimal"),
@@ -40,11 +43,11 @@ STAGES = [
 
 
 def prior(name):
-    arms = read(ROOT / "panels" / (name + "-plan.json"))["arms"]
+    plan = read(ROOT / "panels" / (name + "-plan.json"))
+    verify_sources(plan, fingerprint())
     ids = read(ROOT / "panels" / (name + ".json"))
-    split = read(ROOT / "panels" / (name + "-plan.json"))["split"]
-    return arms, {
-        k: [read(ROOT / "trials" / split / (i + ".json")) for i in v]
+    return plan["arms"], {
+        k: [read(ROOT / "trials" / plan["split"] / (i + ".json")) for i in v]
         for k, v in ids.items()
     }
 
@@ -93,12 +96,95 @@ def execute(name, split, rows, arms, workers, reps=1):
     return panel(name, split, rows, arms, specs, workers, reps, fingerprint())
 
 
+def strong_finalist():
+    finalists = read(ROOT / "finalists.json")
+    verify_sources(finalists, fingerprint())
+    eligible = [name for name in finalists["agents"] if finalists["metrics"][name][0]]
+    if not eligible:
+        raise ValueError("No eligible strong development finalist")
+    name = max(eligible, key=finalists["metrics"].__getitem__)
+    return name, finalists["agents"][name]
+
+
+def expanded_arms(architecture):
+    # cheap_arch promotes exactly one screened model to the full tool policy.
+    winners = [k for k in architecture if k.endswith("_full")]
+    if len(winners) != 1:
+        raise ValueError("Expected one full-tool finalist in cheap_arch")
+    full = winners[0]
+    rich = architecture[full]
+    label = full.removesuffix("_full").removesuffix("_clean")
+    candidate = config(
+        rich["model"],
+        "cascade",
+        rich["effort"],
+        normalize=rich.get("normalize", False),
+        max_tokens=1000,
+    )
+    arms = {
+        label + "_rich": rich,
+        label + "_selective": {**candidate, "early_exit": True},
+        label + "_unresolved": {
+            **candidate,
+            "early_exit": True,
+            "always_full_on_unresolved": True,
+        },
+        label + "_model_only": candidate,
+        label + "_verify": {**rich, "method": "hybrid"},
+    }
+    arms.setdefault(
+        "luna_selective",
+        {**candidate, "model": MODELS["luna"][0], "effort": "low", "early_exit": True},
+    )
+    return arms
+
+
+def cost_holdout(workers, require_routes=False):
+    frozen = read(ROOT / "frozen.json")
+    if frozen != read(ROOT / "cost-selection.json"):
+        raise RuntimeError("Cost selection and frozen decision differ")
+    if require_routes or "routing_scores_sha256" in frozen:
+        scores = sha((ROOT / "routing_scores.csv").read_bytes())
+        if scores != frozen.get("routing_scores_sha256"):
+            raise RuntimeError("Routing validation differs from the frozen decision")
+    if (
+        fingerprint() != frozen["sources"]
+        or sha((ROOT / "panel.json").read_bytes()) != frozen["holdout_panel"]
+    ):
+        raise RuntimeError("Holdout or inference source changed")
+    for f, h in frozen["code"].items():
+        if source_digest(HERE / f) != h:
+            raise RuntimeError("Changed since freeze: " + f)
+    arms = {"agent": frozen["agent"], **frozen["controls"]}
+    specs = routes.setup(model_ids(arms))
+    if any(spec["price"] != frozen["prices"].get(m) for m, spec in specs.items()):
+        raise RuntimeError("Frozen route tariff changed")
+    panel(
+        "holdout",
+        "holdout",
+        read(ROOT / "labels/holdout.json"),
+        arms,
+        specs,
+        workers,
+        frozen["repeats"],
+        fingerprint(),
+    )
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("stage", choices=STAGES)
     p.add_argument("--workers", type=int, default=8)
     a = p.parse_args()
+    with study_stage(ROOT, a.stage):
+        _run_stage(a)
+
+
+def _run_stage(a):
     stage = a.stage
+    if stage == "holdout":
+        cost_holdout(a.workers)
+        return
     dev = read(ROOT / "labels/dev.json")
     first = sample(dev)
     summary_path = ROOT / "cost-selection.json"
@@ -131,17 +217,20 @@ def main():
     if stage == "cheap_arch":
         names, _ = select(candidates, tested, 1 / 12, 3)
         # Include the best eligible paid option even if a free model is best.
-        paid = [k for k in candidates if fresh_cost(tested[k]) > 0]
-        best_paid, _ = select({k: candidates[k] for k in paid}, tested, 1 / 12, 1)
-        names = list(dict.fromkeys(names + best_paid))
+        paid = {
+            k: c
+            for k, c in candidates.items()
+            if ranking(tested[k])[0] and fresh_cost(tested[k]) > 0
+        }
+        if paid:
+            names = list(dict.fromkeys(names + select(paid, tested, 1 / 12, 1)[0]))
         arms = {}
         for k in names:
             cfg = candidates[k]
             arms[k + "_one"] = {**cfg, "one_shot": True}
             arms[k + "_route"] = {**cfg, "early_exit": True}
         best = names[0]
-        strong = read(ROOT / "finalists.json")
-        costly = next(iter(strong["agents"].values()))
+        _, costly = strong_finalist()
         arms[best + "_full"] = {
             **costly,
             "model": candidates[best]["model"],
@@ -161,7 +250,8 @@ def main():
         names = list(dict.fromkeys(names + [accurate]))
         # A paid deployment comparator matters if a free preview passes the screen.
         paid = {k: candidates[k] for k in eligible if fresh_cost(tested[k]) > 0}
-        names = list(dict.fromkeys(names + select(paid, tested, 1 / 12, 1)[0]))
+        if paid:
+            names = list(dict.fromkeys(names + select(paid, tested, 1 / 12, 1)[0]))
         ids = {r["id"] for r in first}
         rest = [r for r in dev if r["id"] not in ids]
         execute(stage, "dev", rest, {k: candidates[k] for k in names}, a.workers)
@@ -169,34 +259,13 @@ def main():
     confirmed, extra = prior("cheap_confirm")
     full = {k: tested[k] + extra[k] for k in confirmed}
     if stage == "cheap_expand":
-        rich = architecture["solar_clean_full"]
-        solar = config(routes.SOLAR, "cascade", normalize=True, max_tokens=1000)
-        explore = {
-            "solar_rich": rich,
-            "solar_selective": {**solar, "early_exit": True},
-            "solar_unresolved": {
-                **solar,
-                "early_exit": True,
-                "always_full_on_unresolved": True,
-            },
-            "solar_model_only": solar,
-            "solar_verify": {**rich, "method": "hybrid"},
-            "luna_selective": {
-                **solar,
-                "model": MODELS["luna"][0],
-                "effort": "low",
-                "early_exit": True,
-            },
-        }
-        execute(stage, "dev", dev, explore, a.workers)
+        execute(stage, "dev", dev, expanded_arms(architecture), a.workers)
         return
     expanded, measured = prior("cheap_expand")
     confirmed.update(expanded)
     full.update(measured)
     if stage == "cheap_validation":
-        strong_info = read(ROOT / "finalists.json")
-        name = max(strong_info["agents"], key=lambda k: strong_info["metrics"][k])
-        anchor = strong_info["agents"][name]
+        name, anchor = strong_finalist()
         names, _ = select(confirmed, full, 1 / 54, 3)
         paid = {
             k: c
@@ -343,33 +412,6 @@ def main():
         save(summary_path, freeze)
         save(ROOT / "frozen.json", freeze)
         return
-    frozen = read(summary_path)
-    if (
-        fingerprint() != frozen["sources"]
-        or sha((ROOT / "panel.json").read_bytes()) != frozen["holdout_panel"]
-    ):
-        raise RuntimeError("Holdout or inference source changed")
-    for f, h in frozen["code"].items():
-        if source_digest(HERE / f) != h:
-            raise RuntimeError("Changed since freeze: " + f)
-    arms = {"agent": frozen["agent"], **frozen["controls"]}
-    specs = routes.setup([c["model"] for c in arms.values()])
-    if any(
-        specs[m]["price"] != price
-        for m, price in frozen["prices"].items()
-        if m in specs
-    ):
-        raise RuntimeError("Frozen route tariff changed")
-    panel(
-        stage,
-        stage,
-        read(ROOT / "labels/holdout.json"),
-        arms,
-        specs,
-        a.workers,
-        REPEATS,
-        fingerprint(),
-    )
 
 
 if __name__ == "__main__":

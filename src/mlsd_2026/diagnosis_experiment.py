@@ -19,6 +19,7 @@ from mlsd_2026.diagnosis_api import (
     tariffs,
 )
 from mlsd_2026.source_versions import recorded_digest
+from mlsd_2026.study_stage import study_stage
 
 MODELS = ["google/gemini-2.5-flash-lite", "openai/gpt-4.1-mini"]
 VARIANTS = ["balanced", "metrics_first", "verify"]
@@ -167,12 +168,23 @@ def main():
         "--stage", choices=["development", "validation", "test"], default="development"
     )
     args = parser.parse_args()
+    with study_stage(WORK, args.stage):
+        _run_stage(args)
+
+
+def _run_stage(args):
+    code = version()
+    freeze_path = WORK / "frozen.json"
+    if args.stage == "test":
+        frozen = json.loads(freeze_path.read_text())
+        if frozen["version"] != code:
+            raise RuntimeError("Code differs from frozen validation configuration")
+        # Also marks an interrupted first test before the first result is saved.
+        (WORK / "trials/test").mkdir(parents=True, exist_ok=True)
     initialize()
     manifest = json.loads((WORK / "manifest.json").read_text())
     rows = [r for r in manifest if r["split"] == args.stage]
     config_path = WORK / "selected_model.json"
-    freeze_path = WORK / "frozen.json"
-    code = version()
     if args.stage == "development":
         # One random repeat per fault, fixed before any model output.
         rng = random.Random(2026)
@@ -244,9 +256,6 @@ def main():
             },
         )
     else:
-        frozen = json.loads(freeze_path.read_text())
-        if frozen["version"] != code:
-            raise RuntimeError("Code differs from frozen validation configuration")
         model = frozen["model"]
         panel(
             "test",

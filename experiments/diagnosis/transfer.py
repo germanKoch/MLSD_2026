@@ -17,20 +17,24 @@ from experiments.diagnosis.run import (
     read,
     sha,
 )
-from mlsd_2026.source_versions import source_digest
+from mlsd_2026.source_versions import source_digest, verify_published
+from mlsd_2026.study_stage import study_stage
 
 MEMBERSHIP = "25b8576d68d042d1d33ee3ec6626c695048a7f54c83faea4e1d66ec64f879f8a"
 
 
-def verify(work):
+def verify(work, *, published=False):
     if not (work / "panels/holdout.json").is_file():
         raise ValueError("Primary TT evaluation has not finished")
     frozen = read(work / "frozen.json")
     if sha((work / "transfer/panel.json").read_bytes()) != MEMBERSHIP:
         raise ValueError("SS membership differs from preregistration")
-    for f, h in frozen["code"].items():
-        if source_digest(HERE / f) != h:
-            raise ValueError("Method changed since freeze: " + f)
+    if published:
+        verify_published(work, "final")
+    elif frozen["sources"] != fingerprint() or any(
+        source_digest(HERE / f) != h for f, h in frozen["code"].items()
+    ):
+        raise ValueError("Method changed since freeze")
     return frozen
 
 
@@ -101,8 +105,8 @@ def collect(work, split, selected):
     return results
 
 
-def publish(work, out):
-    frozen = verify(work)
+def publish(work, out, *, published=False):
+    frozen = verify(work, published=published)
     plan = read(work / "panels/transfer-plan.json")
     controls = {"agent": frozen["agent"], **frozen["controls"]}
     if any(cfg != controls[k] for k, cfg in plan["arms"].items()):
@@ -157,46 +161,61 @@ def publish(work, out):
     (out / "transfer.md").write_text("\n".join(lines) + "\n")
 
 
+def run_transfer(work, workers):
+    frozen = verify(work)
+    if work != ROOT:
+        raise ValueError("Paid runs use the shared budget directory")
+    arms = {
+        "agent": frozen["agent"],
+        **{
+            k: c
+            for k, c in frozen["controls"].items()
+            if k
+            in (
+                "B2",
+                "strong",
+                "strong_B2",
+                "adaptive",
+                "adaptive_B2",
+                "cheap_only",
+                "cheap_only_B2",
+            )
+        },
+    }
+    freeze_arms = {"agent": frozen["agent"], **frozen["controls"]}
+    plan = read(work / "panels/holdout-plan.json")
+    if freeze_arms != plan["arms"] or frozen["repeats"] != plan["repeats"]:
+        raise ValueError("Frozen configuration differs from the completed primary test")
+    specs = routes.setup(model_ids(arms))
+    if any(s["price"] != plan["tariffs"][m] for m, s in specs.items()):
+        raise ValueError("Prices changed")
+    panel(
+        "transfer",
+        "transfer",
+        read(ROOT / "transfer/labels.json"),
+        arms,
+        specs,
+        workers,
+        frozen["repeats"],
+        fingerprint(),
+    )
+
+
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--report-only", action="store_true")
+    p.add_argument(
+        "--published",
+        action="store_true",
+        help="Verify and replay the published archive",
+    )
     p.add_argument("--work", type=Path, default=ROOT)
     p.add_argument("--out", type=Path, default=Path("docs/incident-diagnosis/agent_v2"))
     p.add_argument("--workers", type=int, default=12)
     args = p.parse_args()
-    frozen = verify(args.work)
+    if args.published and not args.report_only:
+        p.error("--published requires --report-only")
     if not args.report_only:
-        if args.work != ROOT:
-            raise ValueError("Paid runs use the shared budget directory")
-        arms = {
-            "agent": frozen["agent"],
-            **{
-                k: c
-                for k, c in frozen["controls"].items()
-                if k
-                in (
-                    "B2",
-                    "strong",
-                    "strong_B2",
-                    "adaptive",
-                    "adaptive_B2",
-                    "cheap_only",
-                    "cheap_only_B2",
-                )
-            },
-        }
-        specs = routes.setup(model_ids(arms))
-        plan = read(ROOT / "panels/holdout-plan.json")
-        if any(s["price"] != plan["tariffs"][m] for m, s in specs.items()):
-            raise ValueError("Prices changed")
-        panel(
-            "transfer",
-            "transfer",
-            read(ROOT / "transfer/labels.json"),
-            arms,
-            specs,
-            args.workers,
-            frozen["repeats"],
-            fingerprint(),
-        )
-    publish(args.work, args.out)
+        with study_stage(args.work, "transfer"):
+            run_transfer(args.work, args.workers)
+    publish(args.work, args.out, published=args.published)

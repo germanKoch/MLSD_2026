@@ -188,11 +188,51 @@ def safe_operation(raw):
     return method if method in KNOWN_METHODS else "other"
 
 
+def completed_spans(frame, signal_s):
+    """Keep spans whose start and completion are visible in the same half-window."""
+    signal = signal_s * 1_000_000
+    start = frame.startTime
+    cutoff = np.where(start.lt(signal).fillna(False), signal, signal + 300_000_000)
+    keep = (
+        start.between(signal - 300_000_000, signal + 300_000_000, inclusive="left")
+        & frame.duration.ge(0)
+        & frame.duration.lt(cutoff - start)
+    )
+    spans = frame.loc[keep].copy()
+    spans["period"] = np.where(spans.startTime < signal, "before", "after")
+    return spans
+
+
+def trace_graph(frame, id_width):
+    parents = frame[["traceID", "spanID", "period", "service"]].rename(
+        columns={"spanID": "parentSpanID"}
+    )
+    children = frame.loc[
+        frame.parentSpanID.notna()
+        & ~frame.parentSpanID.str.fullmatch("0*").fillna(True),
+        ["traceID", "parentSpanID", "service", "period"],
+    ].rename(columns={"service": "peer"})
+    links = children.merge(
+        parents, on=["traceID", "parentSpanID", "period"], how="left"
+    )
+    unresolved = int(links.service.isna().sum())
+    matched = links.dropna(subset=["service"]).query("peer != service")
+    edges = counts_by_period(matched, ["service", "peer"]).to_dict("records")
+    for i, row in enumerate(edges, 1):
+        row["id"] = f"G{i:0{id_width}d}"
+    edges.sort(key=lambda r: -abs(r["after"] - r["before"]))
+    return edges, unresolved
+
+
 def summarize_traces(frame):
+    if "period" not in frame:
+        # Older callers supply relative seconds instead of a prepared period.
+        frame = completed_spans(
+            frame.assign(startTime=(frame.second * 1_000_000).round()), 0
+        )
     frame = frame.drop_duplicates(["traceID", "spanID"]).copy()
     frame["service"] = frame.serviceName.replace({"frontendservice": "frontend"})
     frame = frame[frame.service.isin(SERVICES)].copy()
-    frame["period"] = np.where(frame.second < 0, "before", "after")
     frame["operation"] = frame.operationName.map(
         {s: safe_operation(s) for s in frame.operationName.unique()}
     )
@@ -230,22 +270,7 @@ def summarize_traces(frame):
 
     rows.sort(key=shift, reverse=True)
 
-    parents = frame[["traceID", "spanID", "service"]].rename(
-        columns={"spanID": "parentSpanID"}
-    )
-    children = frame.loc[
-        frame.parentSpanID.notna()
-        & ~frame.parentSpanID.str.fullmatch("0*").fillna(True),
-        ["traceID", "parentSpanID", "service", "period"],
-    ].rename(columns={"service": "peer"})
-    links = children.merge(parents, on=["traceID", "parentSpanID"], how="left")
-    unresolved = int(links.service.isna().sum())
-    edges = counts_by_period(
-        links[links.peer != links.service], ["service", "peer"]
-    ).to_dict("records")
-    for i, row in enumerate(edges, 1):
-        row["id"] = f"G{i:02}"
-    edges.sort(key=lambda r: -abs(r["after"] - r["before"]))
+    edges, unresolved = trace_graph(frame, 2)
     return rows, edges, unresolved
 
 
@@ -258,15 +283,8 @@ def case_evidence(folder, neutral_id, inject_time):
     logs = pd.read_parquet(folder / "logs.parquet")
     logs["second"] = logs.timestamp - inject_time
     logs = logs[logs.second.between(-300, 300, inclusive="left")]
-    traces = pd.read_parquet(folder / "traces.parquet")
+    traces = completed_spans(pd.read_parquet(folder / "traces.parquet"), inject_time)
     traces["second"] = (traces.startTime - inject_time * 1_000_000) / 1_000_000
-    # A duration and status are observable only once a span has completed.
-    cutoff_us = (inject_time + 300) * 1_000_000
-    traces = traces[
-        traces.second.between(-300, 300, inclusive="left")
-        & traces.duration.ge(0)
-        & (traces.startTime + traces.duration < cutoff_us)
-    ]
     window = {
         key: window_bounds(data.second)
         for key, data in [("metrics", metrics), ("logs", logs), ("traces", traces)]

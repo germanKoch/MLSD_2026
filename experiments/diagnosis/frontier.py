@@ -2,9 +2,10 @@
 
 import argparse
 import csv
+import io
 
 from experiments.diagnosis import cheap_routes as routes
-from experiments.diagnosis.cheap import fresh_cost, prior
+from experiments.diagnosis.cheap import cost_holdout, fresh_cost, prior, strong_finalist
 from experiments.diagnosis.routing import choose
 from experiments.diagnosis.run import (
     HERE,
@@ -21,12 +22,15 @@ from experiments.diagnosis.run import (
     sha,
 )
 from mlsd_2026.source_versions import source_digest
+from mlsd_2026.study_stage import study_stage
 
 SOLAR = routes.SOLAR
 TERRA = "openai/gpt-6.1-terra"
 
 
 def fixed(c):
+    if c["method"] == "mix":
+        return mixed(fixed(c["cheap"]), fixed(c["strong"]), c["rule"], "mix_fixed")
     return config(
         c["model"],
         "fixed",
@@ -101,7 +105,15 @@ def policies(work=ROOT):
 
 
 def freeze(test_repeats=REPEATS):
+    with study_stage(ROOT, "freeze"):
+        _freeze(test_repeats)
+
+
+def _freeze(test_repeats):
     options, strong, ref, val = policies()
+    strong_name, strong_config = strong_finalist()
+    if strong_config != strong:
+        raise RuntimeError("Strong finalist differs from its validation configuration")
     b1 = sum(
         read(ROOT / "validation" / (r["id"] + ".json"))["ranking"][0] == r["service"]
         for r in val
@@ -134,10 +146,11 @@ def freeze(test_repeats=REPEATS):
                 "paired_B2_ids": " ".join(t["run"] for t in bs),
             }
         )
-    with (ROOT / "routing_scores.csv").open("w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=rows[0])
-        writer.writeheader()
-        writer.writerows(rows)
+    scores = io.StringIO(newline="")
+    writer = csv.DictWriter(scores, fieldnames=rows[0])
+    writer.writeheader()
+    writer.writerows(rows)
+    scores_bytes = scores.getvalue().encode()
     accepted = [r for r in rows if r["also_matches_baselines"]] or [
         r for r in rows if r["passed_quality"]
     ]
@@ -153,8 +166,8 @@ def freeze(test_repeats=REPEATS):
         )
     name = winner["policy"]
     cfg = options[name][0]
+    b2 = fixed(cfg)
     if cfg["method"] == "mix":
-        b2 = mixed(fixed(cfg["cheap"]), fixed(cfg["strong"]), cfg["rule"], "mix_fixed")
         plus = mixed(
             {**fixed(cfg["cheap"]), "method": "fixed_overview", "consensus": True},
             {**fixed(cfg["strong"]), "method": "fixed_overview", "consensus": True},
@@ -162,7 +175,6 @@ def freeze(test_repeats=REPEATS):
             "mix_fixed",
         )
     else:
-        b2 = fixed(cfg)
         plus = {**b2, "method": "fixed_overview", "consensus": True}
     controls = {
         "B2": b2,
@@ -185,7 +197,7 @@ def freeze(test_repeats=REPEATS):
             key=lambda r: (r["ac1"], r["joint"], -r["mean_usd_list"]),
             default=None,
         )
-        if adaptive and options[adaptive["policy"]][0]["method"] != "mix":
+        if adaptive:
             controls["adaptive"] = options[adaptive["policy"]][0]
             controls["adaptive_B2"] = fixed(controls["adaptive"])
     src_files = [
@@ -221,7 +233,8 @@ def freeze(test_repeats=REPEATS):
         "prices": {m: s["price"] for m, s in specs.items()},
         "within_quality_margin": winner["passed_quality"],
         "at_least_validation_baselines": winner["also_matches_baselines"],
-        "strong_name": "grounded_fusion",
+        "strong_name": strong_name,
+        "routing_scores_sha256": sha(scores_bytes),
         "metrics": {
             r["policy"]: [
                 int(r["passed_quality"]),
@@ -233,6 +246,9 @@ def freeze(test_repeats=REPEATS):
         },
         "validation": {k: v for k, v in winner.items() if not k.endswith("ids")},
     }
+    temporary = ROOT / "routing_scores.tmp"
+    temporary.write_bytes(scores_bytes)
+    temporary.replace(ROOT / "routing_scores.csv")
     save(ROOT / "cost-selection.json", decision)
     save(ROOT / "frozen.json", decision)
     print("Freeze", name, decision["validation"], flush=True)
@@ -248,6 +264,14 @@ def main():
         "--test-repeats", type=int, choices=range(1, REPEATS + 1), default=REPEATS
     )
     args = p.parse_args()
+    if args.stage == "freeze":
+        freeze(args.test_repeats)
+        return
+    with study_stage(ROOT, args.stage):
+        _run_stage(args)
+
+
+def _run_stage(args):
     stage = args.stage
     if stage == "bridge_dev":
         models = {
@@ -263,14 +287,14 @@ def main():
             k + "_seed": config(m, "seeded", e, normalize=True, max_tokens=1200)
             for k, (m, e) in models.items()
         }
-        strong = read(ROOT / "finalists.json")["agents"]["grounded_fusion"]
+        _, strong = strong_finalist()
         for k in ["luna", "mini", "mid"]:
             m, e = models[k]
             arms[k + "_rich"] = {**strong, "model": m, "effort": e, "normalize": True}
         execute(stage, "dev", read(ROOT / "labels/dev.json"), arms, args.workers, 1)
     elif stage == "bridge_validation":
         arms, rs = prior("bridge_dev")
-        strong = read(ROOT / "finalists.json")["agents"]["grounded_fusion"]
+        _, strong = strong_finalist()
         # Keep a representative from each model family. A small dev cost
         # difference should not eliminate all stronger models before validation.
         chosen = {}
@@ -290,31 +314,9 @@ def main():
             args.workers,
             REPEATS,
         )
-        freeze()
-    elif stage == "freeze":
-        if (ROOT / "panels/holdout-plan.json").exists():
-            raise RuntimeError("Holdout already started")
-        freeze(args.test_repeats)
+        _freeze(args.test_repeats)
     else:
-        frozen = read(ROOT / "frozen.json")
-        if any(source_digest(HERE / f) != h for f, h in frozen["code"].items()):
-            raise RuntimeError("Frozen code differs")
-        if sha((ROOT / "panel.json").read_bytes()) != frozen["holdout_panel"]:
-            raise RuntimeError("Changed TT panel")
-        arms = {"agent": frozen["agent"], **frozen["controls"]}
-        specs = routes.setup(model_ids(arms))
-        if {m: s["price"] for m, s in specs.items()} != frozen["prices"]:
-            raise RuntimeError("Price changed after selection")
-        panel(
-            "holdout",
-            "holdout",
-            read(ROOT / "labels/holdout.json"),
-            arms,
-            specs,
-            args.workers,
-            frozen["repeats"],
-            fingerprint(),
-        )
+        cost_holdout(args.workers, require_routes=True)
 
 
 if __name__ == "__main__":

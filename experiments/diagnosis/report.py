@@ -16,7 +16,7 @@ from experiments.diagnosis.agent import consensus
 from experiments.diagnosis.run import HERE, fingerprint
 from mlsd_2026.diagnosis_api import json_bytes
 from mlsd_2026.diagnosis_experiment import score
-from mlsd_2026.source_versions import source_digest
+from mlsd_2026.source_versions import source_digest, verify_published
 
 STAGES = ["dev", "validation", "holdout"]
 LEGACY = "openai/gpt-4.1-mini"
@@ -178,7 +178,9 @@ def baseline_rows(split, rows, work):
     return result
 
 
-def collect(work, stage):
+def collect(work, stage, *, published=False):
+    if published:
+        verify_published(work, "final")
     allowed = STAGES[: STAGES.index(stage) + 1]
     frozen = None
     if stage == "holdout":
@@ -195,9 +197,12 @@ def collect(work, stage):
             != frozen["holdout_panel"]
         ):
             raise ValueError("Holdout membership has changed")
-        if frozen["sources"] != fingerprint() or any(
-            source_digest(HERE / name) != recorded
-            for name, recorded in frozen["code"].items()
+        if not published and (
+            frozen["sources"] != fingerprint()
+            or any(
+                source_digest(HERE / name) != recorded
+                for name, recorded in frozen["code"].items()
+            )
         ):
             raise ValueError("Current diagnosis sources differ from the frozen study")
     calls, prior = ledger(work)
@@ -556,12 +561,12 @@ def routed_validation(work, valid, frozen):
     selected = frozen and frozen["winner"]
     shown = [r for i, r in enumerate(rows) if i < 3 or r[0] == selected]
     return [
-        f"Число конфигураций для сравнения на сохранённых ответах валидации - {len(rows)}. Часть из них выбирает модель до первого запроса. Допуск по двум метрикам Terra и обоим бейзлайнам прошли {sum(r[2] for r in rows)}. "
+        f"Число конфигураций для сравнения на сохранённых ответах валидации - {len(rows)}. Часть из них выбирает модель до первого запроса. Допуск по двум метрикам сильного агента и обоим бейзлайнам прошли {sum(r[2] for r in rows)}. "
         "В таблице приведены три первых варианта по прохождению критериев и цене без скидки за кеш. Все исходные пары ID доступны в routing_scores.csv в архиве.",
         table(
             [
                 "Вариант",
-                "Допуск Terra",
+                "Допуск сильного агента",
                 "AC@1 ≥ B1 и B2 и допуск",
                 "AC@1, %",
                 "Пара, %",
@@ -584,7 +589,7 @@ def routed_validation(work, valid, frozen):
     ]
 
 
-def report(frame, calls, prior, frozen, work):
+def report(frame, calls, prior, frozen, work, *, published=False):
     dev = frame[frame.split == "dev"]
     screen_ids = set(dev.loc[dev.panel == "models", "id"])
     initial_panels = ["models", "ideas", "hybrid", "extras", "control"]
@@ -678,7 +683,9 @@ def report(frame, calls, prior, frozen, work):
     if not bridge.empty:
         sections += [
             "### Сравнение промежуточных моделей",
-            "Перед тестом сравнили конфигурации с разными тарифами и агента, который получает те же начальные измерения, что и B2, и может запросить уточнение.",
+            "В компактном варианте агент сразу видит рейтинги B1 и B3, выбранные по ним метрики и признаки временного профиля. "
+            "После этого он может запросить ещё одно измерение. B2 получает до 12 метрик по величине сдвига, "
+            "наблюдения для лидера B1 и инструкции. Набор входных данных и порядок запросов у этих методов различаются.",
             quality_table(bridge),
         ]
     if "validation" in set(frame.split):
@@ -699,7 +706,7 @@ def report(frame, calls, prior, frozen, work):
             )
             sections.append(
                 f"До просмотра TT выбран `{frozen['winner']}` ({model_label}). "
-                f"Критерий сопоставимости с Terra на валидации по AC@1 и точности пары {'выполнен' if frozen.get('within_quality_margin') else 'не выполнен'}. "
+                f"Критерий сопоставимости со сильным агентом на валидации по AC@1 и точности пары {'выполнен' if frozen.get('within_quality_margin') else 'не выполнен'}. "
                 f"Допуск по обоим бейзлайнам на валидации при соблюдении этого критерия - {'да' if frozen.get('at_least_validation_baselines') else 'нет'}."
             )
     if frozen:
@@ -708,6 +715,7 @@ def report(frame, calls, prior, frozen, work):
         controls = ["B1", "B2", "B3", "fixed_overview", "legacy_B2"]
         controls.extend(k for k in frozen["controls"] if k not in controls)
         rows = []
+        ac1_effects = {}
         target_metrics = ["ac1", "ac3", "joint"]
         for c in controls:
             b = hold[hold.arm == c]
@@ -722,6 +730,7 @@ def report(frame, calls, prior, frozen, work):
             wins = ((paired.ac1_a == 1) & (paired.ac1_b == 0)).sum()
             losses = ((paired.ac1_a == 0) & (paired.ac1_b == 1)).sum()
             estimates = boot(paired, target_metrics)
+            ac1_effects[c] = estimates["ac1"]
             rows.append(
                 [c, wins, losses, *(estimate_ci(estimates[m]) for m in target_metrics)]
             )
@@ -729,7 +738,7 @@ def report(frame, calls, prior, frozen, work):
             "## Независимая проверка переноса, RE2-TT",
             f"Заморожен вариант `{frozen['winner']}` ({model_label}). "
             "B2 получает фиксированные измерения, fixed_overview также получает общий обзор, legacy_B2 использует GPT-4.1-mini. "
-            "Вариант strong сохраняет сильную конфигурацию Terra, выбранную на разработке. "
+            "Вариант strong сохраняет сильную конфигурацию, выбранную на разработке. "
             "На каждую группу «сервис, тип» приходится один инцидент. "
             f"Число прогонов каждой конфигурации LLM на один инцидент - {frozen['repeats']}. Для B1 и B3 прогноз рассчитан один раз. B3 выдаёт рейтинг сервисов, тип сбоя не определяет.",
             quality_table(hold),
@@ -799,12 +808,20 @@ def report(frame, calls, prior, frozen, work):
             f"Дополнительный статистический локализатор B3 дал {pct(means.B3)}% по сервису, тип сбоя он не определяет.",
         )
         details = [
-            f"Разница с B2 - {pct(gap)} п.п. при ориентире пилота +10 п.п. "
+            f"Разница с B2 по AC@1 - {pct(gap)} п.п. Это сравнение двух способов диагностики целиком. "
             f"Принятых отчётов у выбранного варианта - {counts['ok']} из {len(a)}. Остальные {len(failures)} включены в знаменатель. "
             f"В его ответах {invalid} битых ссылок, {over} превышений лимитов и {int(a.unknown.sum())} запросов с неподтверждённым расходом."
         ]
+        delta, low, high = ac1_effects["fixed_overview"]
+        details.append(
+            "Фиксированный контроль `fixed_overview` получает обзор сервисов и рейтинг B3 за один вызов модели. "
+            f"Он дал {pct(means.fixed_overview)}% AC@1. Разница с ним - {pct(delta)} п.п. "
+            f"(95%-й парный интервал от {pct(low)} до {pct(high)} п.п.). "
+            "Отдельный вклад дополнительного запроса этот эксперимент не оценивал."
+        )
         if "strong" in means.index:
             ref = hold[hold.arm == "strong"]
+            strong_model = frozen["controls"]["strong"]["model"]
             matched_ref = (
                 f" Парный фиксированный strong_B2 дал {pct(means['strong_B2'])}% AC@1."
                 if "strong_B2" in means.index
@@ -816,13 +833,13 @@ def report(frame, calls, prior, frozen, work):
 
             sections.insert(
                 2,
-                f"По измеренным токенам 1000 таких разборов без скидки за кеш стоят ${price(a)} у выбранного варианта и ${price(ref)} у сильного агента Terra. "
+                f"По измеренным токенам 1000 таких разборов без скидки за кеш стоят ${price(a)} у выбранного варианта и ${price(ref)} у сильного агента (`{strong_model}`). "
                 "[Себестоимость](costs.md) · [Перенос на Sock Shop](transfer.md)",
             )
             details.append(
-                f"Сильный агент Terra достиг {pct(means.strong)}% AC@1 и {pct(ref.joint.mean())}% по паре. "
+                f"Сильный агент (`{strong_model}`) достиг {pct(means.strong)}% AC@1 и {pct(ref.joint.mean())}% по паре. "
                 f"{matched_ref.strip()} "
-                f"Средний API-расход на один тестовый разбор составил ${fmt(ref.cost_usd.mean(), 6)} у Terra и "
+                f"Средний API-расход на один тестовый разбор составил ${fmt(ref.cost_usd.mean(), 6)} у сильного агента и "
                 f"${fmt(a.cost_usd.mean(), 6)} у выбранного варианта. [Разбор себестоимости](costs.md)",
             )
         if frozen["agent"]["method"] == "mix":
@@ -837,6 +854,14 @@ def report(frame, calls, prior, frozen, work):
                 + ", ".join(parts)
                 + ". В парном B2 правило маршрутизации то же.",
             )
+            light = a[a.routing_model == "cheap"]
+            if route_config["cheap"]["method"] == "seeded" and len(light):
+                details.append(
+                    f"На компактном маршруте один вызов API потребовался в "
+                    f"{int(light.api_calls.eq(1).sum())} из {len(light)} разборов. "
+                    f"Запросов дополнительного измерения в успешно завершённых разборах - "
+                    f"{int((light.route.eq('seeded_read') & light.status.eq('ok')).sum())}."
+                )
         if frozen["agent"]["method"] == "economy":
             routes = Counter(a.route)
             details.append(
@@ -868,7 +893,7 @@ def report(frame, calls, prior, frozen, work):
         f"сумма неразрешённых резервов - ${fmt(reserved, 5)}. Вместе с ними общая верхняя оценка - ${fmt(prior + all_cost + reserved, 5)} из $10. "
         "Один разбор ограничен $0,10, 120 секундами и 12 инструментами.",
         "Единица в [trials.csv](trials.csv) - уникальный прогон. Детерминированные методы представлены отдельной строкой на случай. "
-        "Колонка panels перечисляет все сравнения, где использован этот ответ. Например, 12 ответов solar_clean_full вошли и в solar_rich. "
+        "Колонка panels перечисляет все сравнения, где использован этот ответ. "
         "Сохранены прогнозы, статусы, ID цитат, поисковые запросы и документы, токены, время и цена. [Протокол](protocol.md)",
     ]
     errors = (
@@ -883,17 +908,31 @@ def report(frame, calls, prior, frozen, work):
                 [[*k, v] for k, v in errors.items()],
             )
         )
+    if published:
+        sections.insert(
+            3,
+            "Здесь оценены сохранённые ответы на исходной телеметрии. Исправление границ span "
+            "изменило входы 18 из 30 инцидентов Train Ticket. Качество на новых входах отдельно не измерялось. "
+            "[Аудит трасс](../trace-boundaries.md)",
+        )
     return "\n\n".join(sections) + "\n"
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument(
+        "--published",
+        action="store_true",
+        help="Verify and replay the published archive",
+    )
     p.add_argument("--stage", choices=STAGES, default="holdout")
     p.add_argument("--work", type=Path, default=Path("runs/diagnosis"))
     p.add_argument("--out", type=Path, default=Path("docs/incident-diagnosis/agent_v2"))
     args = p.parse_args()
-    frame, calls, prior, frozen = collect(args.work, args.stage)
-    text = report(frame, calls, prior, frozen, args.work)
+    frame, calls, prior, frozen = collect(
+        args.work, args.stage, published=args.published
+    )
+    text = report(frame, calls, prior, frozen, args.work, published=args.published)
     # One prediction can be read from cache for several comparisons.
     members = frame.groupby("run").apply(
         lambda g: " ".join(g.panel + "/" + g.arm), include_groups=False

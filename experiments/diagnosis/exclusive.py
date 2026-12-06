@@ -17,10 +17,11 @@ def exclusive_duration(spans):
     has_parent = spans.parentSpanID.notna() & ~spans.parentSpanID.str.fullmatch(
         "0*"
     ).fillna(True)
+    scope = ["traceID", "period"] if "period" in spans else ["traceID"]
     children = spans.loc[
-        has_parent, ["traceID", "parentSpanID", "startTime", "end", "index"]
+        has_parent, [*scope, "parentSpanID", "startTime", "end", "index"]
     ]
-    parents = spans[["traceID", "spanID", "startTime", "end", "index"]].rename(
+    parents = spans[[*scope, "spanID", "startTime", "end", "index"]].rename(
         columns={
             "spanID": "parentSpanID",
             "startTime": "parent_start",
@@ -28,7 +29,7 @@ def exclusive_duration(spans):
             "index": "parent",
         }
     )
-    links = children.merge(parents, on=["traceID", "parentSpanID"], how="left")
+    links = children.merge(parents, on=[*scope, "parentSpanID"], how="left")
     matched = links.parent.notna() & links.parent.ne(links["index"])
     spans["has_parent"] = has_parent
     spans["matched_parent"] = spans.index.isin(links.loc[matched, "index"])
@@ -94,7 +95,6 @@ def extract(row):
     }
     names = aliases(services, row.id, "S")
     start = (row.inject_time - 300) * 1_000_000
-    signal = row.inject_time * 1_000_000
     end = (row.inject_time + 300) * 1_000_000
     spans = pd.read_parquet(
         folder / "traces.parquet",
@@ -109,8 +109,7 @@ def extract(row):
         ],
         filters=[("startTime", ">=", start), ("startTime", "<", end)],
     )
-    spans = spans[spans.duration.ge(0) & (spans.startTime + spans.duration < end)]
-    frame = exclusive_duration(spans)
+    frame = exclusive_duration(v1.completed_spans(spans, row.inject_time))
     service_ids = {
         s: names.get(s, names.get(s.removesuffix("service")))
         for s in frame.serviceName.dropna().unique()
@@ -119,7 +118,6 @@ def extract(row):
     frame = frame.dropna(subset=["service"]).copy()
     ops = aliases(frame.operationName.dropna().unique(), row.id, "O")
     frame["operation"] = frame.operationName.map(ops).fillna("unknown")
-    frame["period"] = np.where(frame.startTime < signal, "before", "after")
     service_rows = summaries(frame, ["service"])
     op_rows = summaries(frame, ["service", "operation"])
 

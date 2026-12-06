@@ -1,0 +1,55 @@
+{
+  "packet_sha256": "082c6e1e449e2e5b7666c92da0d253b2f17655e5238efcedcfaeed275f1a08e0",
+  "evaluator": "",
+  "reviewed_blind_by_human": false,
+  "scores": {
+    "A": {
+      "grade": "",
+      "reason": ""
+    },
+    "B": {
+      "grade": "",
+      "reason": ""
+    },
+    "C": {
+      "grade": "",
+      "reason": ""
+    },
+    "D": {
+      "grade": "",
+      "reason": ""
+    },
+    "E": {
+      "grade": "",
+      "reason": ""
+    },
+    "F": {
+      "grade": "",
+      "reason": ""
+    },
+    "G": {
+      "grade": "",
+      "reason": ""
+    },
+    "H": {
+      "grade": "",
+      "reason": ""
+    },
+    "I": {
+      "grade": "",
+      "reason": ""
+    },
+    "J": {
+      "grade": "",
+      "reason": ""
+    },
+    "K": {
+      "grade": "",
+      "reason": ""
+    },
+    "L": {
+      "grade": "",
+      "reason": ""
+    }
+  }
+}

@@ -12,7 +12,7 @@
 uv run --frozen --group eda python scripts/verify_results.py
 ```
 
-Для отдельной проверки второй серии выполните команды ниже.
+Для отдельной проверки второй серии распакуйте архив в пустой каталог. Параметр `--published` сверяет SHA-256 имён и содержимого всех файлов и записанные при заморозке хеши 17 файлов реализации и общих зависимостей со справочником опубликованной ревизии `12c40c4`. Команды работают в копии проекта без `.git`.
 
 ```bash
 uv sync --locked --group eda
@@ -20,13 +20,13 @@ archive_dir=docs/incident-diagnosis/agent_v2
 (cd "$archive_dir" && shasum -a 256 -c evidence.tar.gz.sha256)
 review_dir=$(mktemp -d)
 tar -xzf "$archive_dir/evidence.tar.gz" -C "$review_dir"
-uv run --frozen --group eda python -m experiments.diagnosis.report \
+uv run --frozen --group eda python -m experiments.diagnosis.report --published \
   --work "$review_dir" --out "$review_dir/report"
-uv run --frozen --group eda python -m experiments.diagnosis.cost_report \
+uv run --frozen --group eda python -m experiments.diagnosis.cost_report --published \
   --work "$review_dir" --out "$review_dir/report/costs.md"
-uv run --frozen --group eda python -m experiments.diagnosis.transfer --report-only \
+uv run --frozen --group eda python -m experiments.diagnosis.transfer --report-only --published \
   --work "$review_dir" --out "$review_dir/report"
-uv run --frozen --group eda python -m experiments.diagnosis.local_report \
+uv run --frozen --group eda python -m experiments.diagnosis.local_report --published \
   --work "$review_dir" --out "$review_dir/report/local.md"
 cmp "$archive_dir/local.md" "$review_dir/report/local.md"
 cmp "$archive_dir/transfer.csv" "$review_dir/report/transfer.csv"
@@ -52,7 +52,7 @@ cmp "$archive_dir/costs.md" "$review_dir/report/costs.md"
 | `local/` | Протокол пилота с Ollama, хеш весов, конфигурация компьютера, запросы и ответы по каждому инциденту, результаты и время. |
 | `archive_manifest.json` | SHA-256 каждого вложенного файла, подтверждённый расход и верхняя оценка с резервами. |
 
-После переименования модулей заново выполнили тесты проекта. Хеши прежнего архива и обоих журналов тестирования записаны в `provenance/layout-migration.json`. Версии кода в `frozen.json` и идентификаторы прогонов относятся ко времени эксперимента. При пересчёте таблица `src/mlsd_2026/source_versions.toml` связывает точный SHA-256 переименованного файла с его исходной версией. Телеметрия, запросы и ответы моделей, предсказания и счета сверяются по хешам их содержимого.
+Хеш отдельного измерения или журнала можно найти в `archive_manifest.json`. Контрольные суммы всего комплекта и исходного кода опубликованной версии находятся в `src/mlsd_2026/published_sources.toml`. История переименования модулей записана в `provenance/layout-migration.json`. Обновлённая подготовка данных, заморозка и выбор конфигурации применяются при новых запусках. Их качество и расходы можно оценить по результатам отдельного эксперимента.
 
 Чтобы проверить конкретное решение, возьмите `run` из `trials.csv`. Аргументы вызовов и измерения лежат в `prediction.tool_trace`. Последовательность запросов к LLM доступна в SQLite по тому же `run` в порядке `step`. При локальном ответе число запросов равно нулю.
 
@@ -109,12 +109,12 @@ uv run --frozen --group eda python -m experiments.diagnosis.local_ollama
 uv run --frozen --group eda python -m experiments.diagnosis.local_report
 ```
 
-Чтобы запустить выбранного агента на одном окне из распакованного архива, передайте сводку и файл измерений span. Команда использует ключ и общий журнал расходов. В stdout появится диагноз и путь к полному журналу разбора.
+Чтобы запустить агента на одном окне после новой заморозки, передайте конфигурацию этого запуска, сводку и файл измерений span. Команда использует ключ и общий журнал расходов. В stdout появится диагноз и путь к полному журналу разбора.
 
 ```bash
 uv run --frozen --group eda python -m experiments.diagnosis.diagnose \
-  "$review_dir/dev/ob-002.json" --config "$review_dir/frozen.json" \
-  --sidecar "$review_dir/exclusive/dev/ob-002.json"
+  runs/diagnosis/dev/ob-002.json --config runs/diagnosis/frozen.json \
+  --sidecar runs/diagnosis/exclusive/dev/ob-002.json
 ```
 
 Ограничитель учитывает стоимость прошлой серии, завершённые вызовы и резервы новых запросов в пределах общих $10. Перед упаковкой нужны завершённые панели, зафиксированная конфигурация и журнал без активных запросов. Для своей серии укажите отдельный путь результата.

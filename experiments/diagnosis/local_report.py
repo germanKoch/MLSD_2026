@@ -9,13 +9,16 @@ from pathlib import Path
 from experiments.diagnosis.formatting import normalize
 from mlsd_2026.diagnosis_agent import _report
 from mlsd_2026.diagnosis_experiment import score
+from mlsd_2026.source_versions import verify_published
 
 
 def read(path):
     return json.loads(path.read_bytes())
 
 
-def report(work, out):
+def report(work, out, *, published=False):
+    if published:
+        verify_published(work, "final")
     local = work / "local"
     spec = read(local / "protocol.json")["manifest"]
     decision = read(local / "decision.json")
@@ -139,9 +142,14 @@ def report(work, out):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--published",
+        action="store_true",
+        help="Verify and replay the published archive",
+    )
     parser.add_argument("--work", type=Path, default=Path("runs/diagnosis"))
     parser.add_argument(
         "--out", type=Path, default=Path("docs/incident-diagnosis/agent_v2/local.md")
     )
     args = parser.parse_args()
-    report(args.work, args.out)
+    report(args.work, args.out, published=args.published)

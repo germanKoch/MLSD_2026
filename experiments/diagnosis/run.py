@@ -13,6 +13,7 @@ from experiments.diagnosis import agent, api
 from mlsd_2026.diagnosis_api import json_bytes
 from mlsd_2026.diagnosis_experiment import save, score
 from mlsd_2026.source_versions import source_digest
+from mlsd_2026.study_stage import study_stage
 
 ROOT = Path("runs/diagnosis")
 HERE = Path(__file__).parent
@@ -38,7 +39,10 @@ def fingerprint():
     return {
         name: source_digest(HERE / name)
         for name in ["data.py", "agent.py", "api.py", "knowledge.json"]
-    } | {"parser": source_digest(Path("src/mlsd_2026/diagnosis_agent.py"))}
+    } | {
+        "parser": source_digest(Path("src/mlsd_2026/diagnosis_agent.py")),
+        "telemetry": source_digest(Path("src/mlsd_2026/diagnosis_data.py")),
+    }
 
 
 def sample(rows):
@@ -211,7 +215,12 @@ def panel(name, split, rows, arms, specs, workers, repeats, sources):
         "sources": sources,
         "tariffs": {m: s["price"] for m, s in specs.items()},
     }
-    save(root / (name + "-plan.json"), parameters)
+    plan = root / (name + "-plan.json")
+    if plan.exists():
+        if read(plan) != parameters:
+            raise RuntimeError(f"Existing {name} panel has different parameters")
+    else:
+        save(plan, parameters)
     out = defaultdict(list)
     print(f"{name}: {len(jobs)} trials, {len(rows)} cases", flush=True)
     with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -275,6 +284,11 @@ def main():
     )
     parser.add_argument("--workers", type=int, default=8)
     args = parser.parse_args()
+    with study_stage(ROOT, args.stage):
+        _run_stage(args)
+
+
+def _run_stage(args):
     stage = args.stage
     sources = fingerprint()
     if stage in ("models", "ideas", "hybrid", "extras", "confirm"):

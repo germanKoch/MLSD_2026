@@ -14,6 +14,7 @@ from mlsd_2026.diagnosis_data import fit_b0
 from mlsd_2026.diagnosis_experiment import REPEATS, VARIANTS, score
 from mlsd_2026.diagnosis_experiment import version as source_version
 from mlsd_2026.diagnosis_tools import search_runbooks
+from mlsd_2026.source_versions import verify_published
 
 STAGES = ["dev", "validation", "test"]
 METRICS = ["ac1", "ac3", "joint"]
@@ -108,11 +109,14 @@ def baseline(truth, rank, fault, method, stage, version):
     return flat_trial(trial, truth)
 
 
-def collect(work, final_stage):
+def collect(work, final_stage, *, published=False):
+    expected_version = (
+        verify_published(work, "initial")["version"] if published else source_version()
+    )
     chosen = read(work / "selected_model.json")
     frozen = read(work / "frozen.json") if final_stage != "dev" else {}
     version = chosen["version"]
-    if version != source_version():
+    if version != expected_version:
         raise ValueError("Use the source revision that produced the selected runs")
     if frozen and (frozen["version"] != version or frozen["model"] != chosen["model"]):
         raise ValueError("Validation and development configurations differ")
@@ -258,7 +262,7 @@ def runbook_recall(work):
 def evidence_threshold(frame, model):
     sample = frame[(frame.model == model) & (frame.variant == "balanced")]
     counts = sample.valid_ids.map(lambda refs: len(set(refs.split())))
-    rows, ranking = [], []
+    rows = []
     for k in (1, 2, 3):
         accepted = (sample.status == "ok") & (counts >= k)
         correct = int(sample.loc[accepted, "ac1"].sum())
@@ -272,12 +276,11 @@ def evidence_threshold(frame, model):
                 pct(correct / covered) if covered else "-",
             ]
         )
-        ranking.append((correct, covered, -k))
-    k = -max(ranking)[2]
     return (
-        "На сохранённых ответах balanced проверили порог отказа по числу разных "
-        "процитированных наблюдений, доступных модели. При недостатке ссылок заменяли "
-        "диагноз отказом. Выбирали по AC@1 на всех прогонах, затем по покрытию, при равенстве брали меньший порог.\n\n"
+        "У исходного агента для диагноза требуется хотя бы одна ссылка на полученное измерение. "
+        "Это правило задано в формате ответа до эксперимента. Таблица показывает, как изменились "
+        "бы покрытие и точность, если бы ответы balanced с меньшим числом разных ссылок "
+        "заменили отказом. В общей AC@1 отказ считается ошибкой.\n\n"
         + table(
             [
                 "Мин. наблюдений",
@@ -288,7 +291,6 @@ def evidence_threshold(frame, model):
             ],
             rows,
         )
-        + f"\n\nПо этому правилу выбран порог {k}. В конфигурации агента задан порог 1."
     )
 
 
@@ -579,7 +581,7 @@ def paired_bootstrap(part, variant):
     )
 
 
-def report(df, chosen, frozen, work):
+def report(df, chosen, frozen, work, *, published=False):
     llm = df[df.model != ""]
     parts = [
         "# Диагностика инцидентов на RCAEval RE2-OB",
@@ -593,6 +595,13 @@ def report(df, chosen, frozen, work):
         "Для B0 и B1 достаточно одного расчёта. Ссылку считаем верной, если инструмент вернул указанный ID в этом прогоне. "
         "Смысл объяснения требует отдельной проверки.",
     ]
+    if published:
+        parts.insert(
+            1,
+            "Метрики получены по архивным входам. После исправления границ span изменилась телеметрия "
+            "55 из 90 случаев первой серии. Повторных вызовов модели на этих входах не было. "
+            "[Проверка по исходным трассам](trace-boundaries.md)",
+        )
     if "test" in set(df.stage):
         parts.insert(1, decision(df[df.stage == "test"], frozen))
     full = df[df.stage == "development_all"]
@@ -634,7 +643,7 @@ def report(df, chosen, frozen, work):
         if stage == "dev":
             parts.extend(
                 [
-                    "### Порог отказа",
+                    "### Чувствительность к числу ссылок",
                     evidence_threshold(g, chosen["model"]),
                     "### Поиск инструкции",
                     runbook_recall(work),
@@ -686,12 +695,17 @@ def report(df, chosen, frozen, work):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--published",
+        action="store_true",
+        help="Verify and replay the published archive",
+    )
     parser.add_argument("--work", type=Path, default=Path("runs/initial_diagnosis"))
     parser.add_argument("--out", type=Path, default=Path("docs/incident-diagnosis"))
     parser.add_argument("--stage", choices=STAGES, default="test")
     args = parser.parse_args()
-    data, chosen, frozen = collect(args.work, args.stage)
-    content = report(data, chosen, frozen, args.work)
+    data, chosen, frozen = collect(args.work, args.stage, published=args.published)
+    content = report(data, chosen, frozen, args.work, published=args.published)
     args.out.mkdir(exist_ok=True, parents=True)
     in_full_development = (data.stage == "dev") & data.method.isin(["B0", "B1"])
     unique = data[~in_full_development]
