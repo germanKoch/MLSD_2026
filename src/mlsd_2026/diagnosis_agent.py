@@ -10,20 +10,11 @@ SYSTEM = """You diagnose microservice faults from sanitized read-only telemetry.
 When ready, output ONLY one JSON object using these keys:
 {"service":"a catalog service or null","fault":"cpu|mem|disk|delay|loss|socket or null","alternatives":["other service"],"evidence":["exact telemetry record id"],"explanation":"one or two sentences relating observed values to the hypothesis","checks":["a specific read-only follow-up check"]}.
 Use JSON null for both service and fault to abstain. Provide at most two distinct alternative services and one to three checks. A diagnosis needs at least one observed telemetry ID. Cite IDs in evidence exactly as returned. Runbooks guide interpretation and are not incident evidence. Give a concise report in English."""
-POLICIES = {
-    "balanced": (
-        3,
-        "Start with the metrics overview. Select additional sources or services as needed to differentiate the most likely alternatives.",
-    ),
-    "metrics_first": (
-        2,
-        "First compare the strongest resource shifts. Prioritize metrics at the candidate, then use targeted tools to distinguish resource, network and downstream symptoms.",
-    ),
-    "verify": (
-        3,
-        "Test the leading candidate against another service and check at least one other source if available. Use the strongest competing explanation to decide which evidence to collect.",
-    ),
-}
+AGENT_INSTRUCTION = "Start with the metrics overview. Select additional sources or services as needed to differentiate the most likely alternatives. Use tool calls to collect evidence. You may request several tools in a turn. Finish early when evidence is sufficient."
+
+
+class InvalidReport(ValueError):
+    """Validation errors safe to include in a saved prediction."""
 
 
 def _empty(status):
@@ -41,28 +32,28 @@ def _empty(status):
 
 def _report(content, services, observed):
     if not isinstance(content, str):
-        raise ValueError("No text report")
+        raise InvalidReport("No text report")
     text = content.strip()
     if text.startswith("```") and text.endswith("```"):
         lines = text.splitlines()
         text = "\n".join(lines[1:-1])
     body = json.loads(text)
     if not isinstance(body, dict):
-        raise ValueError("Expected JSON report")
+        raise InvalidReport("Expected JSON report")
     service, fault = body.get("service"), body.get("fault")
     if (
         not {"service", "fault", "evidence", "explanation", "checks", "alternatives"}
         <= body.keys()
     ):
-        raise ValueError("Incomplete JSON report")
+        raise InvalidReport("Incomplete JSON report")
     abstain = service is None and fault is None
     if not abstain and (service not in services or fault not in FAULTS):
-        raise ValueError("Unknown service or fault")
+        raise InvalidReport("Unknown service or fault")
     lists = [body.get(key) for key in ("evidence", "alternatives", "checks")]
     if not all(
         isinstance(seq, list) and all(isinstance(x, str) for x in seq) for seq in lists
     ):
-        raise ValueError("Expected arrays of strings")
+        raise InvalidReport("Expected arrays of strings")
     evidence, alternatives, checks = lists
     if (
         len(checks) > 3
@@ -70,9 +61,9 @@ def _report(content, services, observed):
         or len(set(alternatives)) != len(alternatives)
         or any(s not in services or s == service for s in alternatives)
     ):
-        raise ValueError("Invalid alternatives or follow-up checks")
+        raise InvalidReport("Invalid alternatives or follow-up checks")
     if not isinstance(body.get("explanation"), str):
-        raise ValueError("Invalid explanation")
+        raise InvalidReport("Invalid explanation")
     invalid = [ref for ref in evidence if ref not in observed]
     status = "abstain" if abstain else "ok"
     if invalid or (
@@ -91,24 +82,19 @@ def _report(content, services, observed):
     }
 
 
-def run(case: dict, method: str, chat, *, variant: str = "balanced") -> dict:
+def run(case: dict, method: str, chat) -> dict:
     """chat(messages, tools=None) must return an OpenAI assistant message dict.
 
     The caller enforces API cost and transport timeout. Failed or partial runs
     retain their complete observation trace for scoring and auditing.
     """
-    allowed = {
-        "B2": {"balanced", "fixed"},
-        "agent": {*POLICIES, "no_logs", "no_traces", "no_runbooks"},
-    }
-    if variant not in allowed.get(method, set()):
-        raise ValueError("Unknown method or policy")
+    if method not in ("B2", "agent"):
+        raise ValueError(f"Unknown method: {method}")
     started = time.monotonic()
     trace, observed = [], set()
     model_calls = 0
     raw_report = None
     services = case["services"]
-    policy = POLICIES.get(variant, POLICIES["balanced"])
     messages = [
         {"role": "system", "content": SYSTEM},
         {
@@ -131,23 +117,9 @@ def run(case: dict, method: str, chat, *, variant: str = "balanced") -> dict:
         return chat(messages, tools=tools)
 
     try:
-        with session(case, variant) as request:
-            definitions = request("tools/list", {})["tools"]
-            model_tools = [
-                {
-                    "type": "function",
-                    "function": {
-                        "name": t["name"],
-                        "description": t["description"],
-                        "parameters": t["inputSchema"],
-                    },
-                }
-                for t in definitions
-            ]
+        with session(case) as request:
 
             def observe(name, args):
-                if len(trace) >= MAX_TOOLS:
-                    raise ValueError("Tool call limit exceeded")
                 packet = request("tools/call", {"name": name, "arguments": args})
                 body = json.loads(packet["content"][0]["text"])
                 records = body.get("records", [])
@@ -186,13 +158,19 @@ def run(case: dict, method: str, chat, *, variant: str = "balanced") -> dict:
                 )
                 reply = ask()
             else:
-                max_rounds, instruction = policy
-                messages[0]["content"] += (
-                    "\n"
-                    + instruction
-                    + " Use tool calls to collect evidence. You may request several tools in a turn. Finish early when evidence is sufficient."
-                )
-                for _ in range(max_rounds):
+                model_tools = [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": t["name"],
+                            "description": t["description"],
+                            "parameters": t["inputSchema"],
+                        },
+                    }
+                    for t in request("tools/list", {})["tools"]
+                ]
+                messages[0]["content"] += "\n" + AGENT_INSTRUCTION
+                for _ in range(3):
                     reply = ask(model_tools)
                     calls = reply.get("tool_calls") or []
                     if not calls:
@@ -239,20 +217,9 @@ def run(case: dict, method: str, chat, *, variant: str = "balanced") -> dict:
                 result["error"] = "TimeoutError"
     except Exception as exc:
         result = _empty("error")
-        result["error"] = type(exc).__name__
-        if isinstance(exc, ValueError) and type(exc) is ValueError:
-            # Only our known report errors reach this field; do not echo API errors.
-            safe = {
-                "No text report",
-                "Expected JSON report",
-                "Incomplete JSON report",
-                "Unknown service or fault",
-                "Expected arrays of strings",
-                "Invalid alternatives or follow-up checks",
-                "Invalid explanation",
-            }
-            if str(exc) in safe:
-                result["error"] = str(exc)
+        result["error"] = (
+            str(exc) if isinstance(exc, InvalidReport) else type(exc).__name__
+        )
     result.update(
         tool_calls=len(trace),
         tool_trace=trace,

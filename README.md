@@ -1,34 +1,33 @@
 # Агент диагностики инцидентов
 
-Агент помогает дежурному инженеру найти сервис, в котором возник сбой, и определить его причину. Он читает метрики, логи и трассы за пять минут до и после сигнала, ссылается на измерения и предлагает следующую проверку.
+По метрикам, логам и трассам Online Boutique агент определяет проблемный сервис, предполагает тип сбоя и ссылается на наблюдения. Для сравнения есть два бейзлайна. B1 ранжирует сервисы по сдвигам метрик. B2 собирает данные в фиксированном порядке и один раз вызывает GPT-4.1-mini. Агент использует ту же модель и сам выбирает запросы к локальным MCP-инструментам.
 
-**[Обзор для ревьюера](docs/incident-diagnosis/README.md)** содержит описание реализации, сравнение с базовыми методами и результаты проверки на двух новых приложениях. Для пилота на Online Boutique выбран B2 с GPT-4.1-mini. В отдельной проверке переноса на 60 инцидентах Train Ticket и Sock Shop агент Solar/Terra правильно определил сервис в 95,8% разборов, сервис вместе с типом сбоя - в 45,0%. Фактическая цена API составила $2,11 за 1 000 разборов.
+[Результаты и предсказания](docs/incident-diagnosis/results.md) · [План пилота](docs/ml_system_design_doc.md#3-подготовка-пилота) · [EDA](notebooks/01_rcaeval_eda.ipynb)
 
-| Что посмотреть | Где найти |
-| --- | --- |
-| Постановка задачи и план пилота | [Дизайн системы](docs/ml_system_design_doc.md) |
-| Разведочный анализ метрик, логов и трасс | [Ноутбук по RCAEval](notebooks/01_rcaeval_eda.ipynb) |
-| Что дали инструменты, база знаний и смена модели | [Проверка гипотез](docs/incident-diagnosis/agent_v2/results.md) |
-| Как качество и цена меняются между приложениями | [Сравнение методов](docs/incident-diagnosis/agent_v2/costs.md) |
-| Как агент выбирает модель и разбирает инцидент | [Правило выбора модели](experiments/diagnosis/routing.py) и [команда диагностики](experiments/diagnosis/diagnose.py) |
+## Проверить результаты
 
-## Как проверить результаты
-
-Из корня репозитория выполните команду с Python 3.13 и uv. Она сверит контрольные суммы двух архивов, пересчитает отчёты во временной папке и сравнит их с опубликованными файлами. Для проверки достаточно сохранённых ответов моделей. Ключ API и загрузка телеметрии не нужны.
+Из корня репозитория запустите пересчёт по сохранённым ответам. Достаточно Python 3.13, ключ API не нужен.
 
 ```bash
-uv run --frozen --group eda python scripts/verify_results.py
+python3 scripts/verify_results.py
 ```
 
-[Состав архивов и запуск агента на одном инциденте](docs/incident-diagnosis/agent_v2/README.md) · [Инструкция для первой серии](docs/incident-diagnosis/reproduce-initial.md)
+## Разобрать один инцидент
 
-## Проверки кода
+В архиве есть подготовленные окна. Эти команды достают одно окно и запускают B1 локально.
 
 ```bash
-uv run --frozen --group eda python -m unittest discover -s tests
-uv run --frozen --group eda python -m unittest discover -s experiments/diagnosis
-uv run --frozen ruff check .
-uv run --frozen ruff format --check .
+uv sync --locked --group eda
+mkdir -p runs/example
+tar -xzf docs/incident-diagnosis/experiment.tar.gz -C runs/example cases/ob-001.json
+uv run --frozen --group eda mlsd-2026 runs/example/cases/ob-001.json --method B1
 ```
 
-Версии зависимостей зафиксированы в `uv.lock`. Скачанные данные находятся в `data/`, рабочие журналы - в `runs/`. Материалы для воспроизведения лежат рядом с отчётами в `docs/incident-diagnosis/`.
+Для B2 или агента задайте `OPENROUTER_API_KEY` и укажите `--method B2` или `--method agent`. Каждый запуск сохраняет свой отчёт в `runs/incident_diagnosis/`.
+
+Чтобы собрать окна из исходных Parquet, выполните команды ниже. Сводки появятся в `runs/prepared/cases/`, эталонные диагнозы для вычисления метрик - отдельно в `runs/prepared/manifest.json`.
+
+```bash
+uv run --frozen --group eda python scripts/download_rcaeval.py
+uv run --frozen --group eda python -m mlsd_2026.diagnosis_data --splits validation test
+```

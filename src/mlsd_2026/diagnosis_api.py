@@ -1,18 +1,34 @@
-"""Metered OpenRouter client. One SQLite ledger is shared by all repetitions."""
+"""OpenRouter client for the published Online Boutique model, with a shared USD cap."""
 
-import hashlib
 import json
 import os
 import sqlite3
 import time
-import urllib.error
 import urllib.request
+from contextlib import closing, contextmanager
+from decimal import ROUND_CEILING, Decimal
 from pathlib import Path
 
-BASE = "https://openrouter.ai/api/v1"
-WORK = Path("runs/initial_diagnosis")
-LIMITS = {"dev": 10, "validation": 20, "test": 15, "retry": 5}
-MAX_OUTPUT = 720
+WORK = Path(__file__).resolve().parents[2] / "runs" / "incident_diagnosis"
+MODEL = "openai/gpt-4.1-mini"
+NANO = 10**9
+PROJECT_CAP = 10 * NANO
+CASE_CAP = NANO // 10
+# Published cost ledgers: 0.937171240 + 7.357691512 USD.
+ARCHIVED_SPEND = 8_294_862_752
+# Per-token price ceilings from the frozen Online Boutique configuration, in nano-USD.
+INPUT_RATE, OUTPUT_RATE, MAX_OUTPUT = 400, 1600, 720
+
+
+class BudgetError(RuntimeError):
+    pass
+
+
+def nanos(value):
+    cost = Decimal(str(value))
+    if not cost.is_finite() or cost < 0:
+        raise ValueError("Invalid USD amount")
+    return int((cost * NANO).to_integral_value(rounding=ROUND_CEILING))
 
 
 def api_key():
@@ -29,141 +45,144 @@ def api_key():
     raise RuntimeError("Missing OpenRouter key")
 
 
-def json_bytes(value):
-    return json.dumps(
-        value, sort_keys=True, ensure_ascii=False, separators=(",", ":")
-    ).encode()
-
-
 def request(path, payload=None, timeout=25):
-    body = None if payload is None else json_bytes(payload)
     req = urllib.request.Request(
-        BASE + path,
-        data=body,
+        "https://openrouter.ai/api/v1" + path,
+        data=payload,
         headers={
             "Authorization": "Bearer " + api_key(),
             "Content-Type": "application/json",
-            "X-Title": "MLSD offline diagnosis",
         },
     )
     with urllib.request.urlopen(req, timeout=timeout) as response:
         return json.load(response)
 
 
-def tariffs(models):
-    catalog = {m["id"]: m for m in request("/models")["data"]}
-    prices = {}
-    for model in models:
-        item = catalog[model]
-        if "tools" not in item["supported_parameters"]:
-            raise ValueError(f"No tool support: {model}")
-        prices[model] = {k: float(item["pricing"][k]) for k in ("prompt", "completion")}
-    return prices
-
-
+@contextmanager
 def database():
-    db = sqlite3.connect(WORK / "cost.sqlite", timeout=30)
-    return db
-
-
-def initialize():
-    WORK.mkdir(parents=True, exist_ok=True)
-    with database() as db:
-        db.execute("""CREATE TABLE IF NOT EXISTS calls
-         (id INTEGER PRIMARY KEY, run TEXT, stage TEXT, amount REAL, actual REAL,
-          input_tokens INTEGER, output_tokens INTEGER, generation TEXT, provider TEXT,
-          digest TEXT, status TEXT)""")
-
-
-class BudgetError(RuntimeError):
-    pass
+    with closing(sqlite3.connect(WORK / "cost.sqlite")) as db, db:
+        db.row_factory = sqlite3.Row
+        yield db
 
 
 class Chat:
-    def __init__(self, run, stage, model, price):
-        self.run, self.stage, self.model, self.price = run, stage, model, price
+    def __init__(self, run):
+        self.run = run
         self.start = time.monotonic()
-        self.calls = []
+        WORK.mkdir(parents=True, exist_ok=True)
+        with database() as db:
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS calls (
+                    id INTEGER PRIMARY KEY, run TEXT, reserved INTEGER, actual INTEGER,
+                    status TEXT, request TEXT, response TEXT, elapsed REAL
+                );
+                CREATE TABLE IF NOT EXISTS budget (id INTEGER PRIMARY KEY, prior INTEGER);
+            """)
+        usage = nanos(request("/key")["data"]["usage"])
+        with database() as db:
+            db.execute("BEGIN IMMEDIATE")
+            billed = db.execute(
+                "SELECT coalesce(sum(actual), 0) FROM calls"
+            ).fetchone()[0]
+            db.execute(
+                "INSERT INTO budget VALUES(1,?) ON CONFLICT(id) DO UPDATE SET prior=max(prior,excluded.prior)",
+                (max(ARCHIVED_SPEND, usage - billed),),
+            )
 
     def __call__(self, messages, tools=None):
+        if any(
+            m.get("content") is not None and not isinstance(m["content"], str)
+            for m in messages
+        ):
+            raise ValueError("Only text observations are supported")
+        if any(t.get("type") != "function" for t in tools or []):
+            raise ValueError("Only local function tools are supported")
         payload = {
-            "model": self.model,
+            "model": MODEL,
             "messages": messages,
             "temperature": 0,
             "max_tokens": MAX_OUTPUT,
             "provider": {
+                "only": ["openai"],
+                "allow_fallbacks": False,
                 "require_parameters": True,
                 "max_price": {
-                    "prompt": self.price["prompt"] * 1e6,
-                    "completion": self.price["completion"] * 1e6,
+                    "prompt": INPUT_RATE / 1000,
+                    "completion": OUTPUT_RATE / 1000,
+                    "request": 0,
                 },
             },
         }
         if tools:
             payload.update(tools=tools, tool_choice="auto")
-        # UTF-8 byte length and a framing allowance upper-bound token estimates.
-        bound = (len(json_bytes(payload)) + 256) * self.price[
-            "prompt"
-        ] + MAX_OUTPUT * self.price["completion"]
-        digest = hashlib.sha256(json_bytes(payload)).hexdigest()
-        remain = 120 - (time.monotonic() - self.start)
-        if remain < 1:
-            raise TimeoutError("incident deadline")
+        raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
+        # UTF-8 bytes conservatively bound text tokens; allow for provider framing.
+        prompt_bound = len(raw) + 1024 + 96 * (len(messages) + len(tools or []))
+        reserve = prompt_bound * INPUT_RATE + (MAX_OUTPUT + 32) * OUTPUT_RATE
         with database() as db:
             db.execute("BEGIN IMMEDIATE")
-            global_spend, stage_spend, case_spend = db.execute(
-                """SELECT coalesce(sum(amount),0), coalesce(sum(CASE WHEN stage=? THEN amount END),0),
-                coalesce(sum(CASE WHEN run=? THEN amount END),0) FROM calls""",
-                (self.stage, self.run),
+            spent, case, disputed = db.execute(
+                """SELECT coalesce(sum(coalesce(actual,reserved)),0),
+                coalesce(sum(CASE WHEN run=? THEN coalesce(actual,reserved) END),0),
+                count(CASE WHEN status='billing_mismatch' OR (run=? AND actual IS NULL) THEN 1 END) FROM calls""",
+                (self.run, self.run),
             ).fetchone()
+            prior = db.execute("SELECT prior FROM budget WHERE id=1").fetchone()[0]
             if (
-                global_spend + bound > 50
-                or stage_spend + bound > LIMITS[self.stage]
-                or case_spend + bound > 0.10
+                disputed
+                or prior + spent + reserve > PROJECT_CAP
+                or case + reserve > CASE_CAP
             ):
-                raise BudgetError("pre-call budget limit")
-            call_id = db.execute(
-                "INSERT INTO calls(run,stage,amount,digest,status) VALUES(?,?,?,?,?)",
-                (self.run, self.stage, bound, digest, "reserved"),
+                raise BudgetError("Project or incident spending limit")
+            remain = 120 - (time.monotonic() - self.start)
+            if remain < 1:
+                raise TimeoutError("Incident deadline")
+            call = db.execute(
+                "INSERT INTO calls(run,reserved,status,request) VALUES(?,?,'reserved',?)",
+                (self.run, reserve, raw.decode()),
             ).lastrowid
+
+        started = time.monotonic()
+        response = None
         try:
-            res = request("/chat/completions", payload, timeout=min(60, remain))
-            if res.get("error"):
-                raise RuntimeError(
-                    "OpenRouter response error: " + str(res["error"].get("code"))
-                )
-            usage = res["usage"]
-            cost = float(usage["cost"])  # Never interpret unreported usage as zero.
-            if cost < 0:
-                raise ValueError("Invalid cost")
-            meta = {
-                "cost": cost,
-                "tokens_in": usage["prompt_tokens"],
-                "tokens_out": usage["completion_tokens"],
-                "provider": res.get("provider"),
-                "generation": res["id"],
-                "request_hash": digest,
-                "finish": res["choices"][0]["finish_reason"],
-            }
-            self.calls.append(meta)
+            response = request("/chat/completions", raw, timeout=min(60, remain))
+            actual = nanos(response["usage"]["cost"])
+        except Exception as exc:
             with database() as db:
                 db.execute(
-                    "UPDATE calls SET amount=?,actual=?,input_tokens=?,output_tokens=?,generation=?,provider=?,status='charged' WHERE id=?",
+                    "UPDATE calls SET status=?,response=?,elapsed=? WHERE id=?",
                     (
-                        cost,
-                        cost,
-                        meta["tokens_in"],
-                        meta["tokens_out"],
-                        meta["generation"],
-                        meta["provider"],
-                        call_id,
+                        type(exc).__name__,
+                        json.dumps(response),
+                        time.monotonic() - started,
+                        call,
                     ),
                 )
-            return res["choices"][0]["message"]
-        except Exception as err:
-            with database() as db:
-                db.execute(
-                    "UPDATE calls SET status=? WHERE id=?",
-                    (type(err).__name__, call_id),
-                )
             raise
+        mismatch = actual > reserve or response.get("provider") != "OpenAI"
+        with database() as db:
+            db.execute(
+                "UPDATE calls SET actual=?,status=?,response=?,elapsed=? WHERE id=?",
+                (
+                    actual,
+                    "billing_mismatch" if mismatch else "charged",
+                    json.dumps(response),
+                    time.monotonic() - started,
+                    call,
+                ),
+            )
+        if mismatch:
+            raise BudgetError("Charge or provider outside the verified bound")
+        return response["choices"][0]["message"]
+
+    def calls(self):
+        with database() as db:
+            rows = db.execute(
+                """SELECT id, status, actual / 1e9 AS cost_usd,
+                   reserved / 1e9 AS reserved_usd, elapsed AS elapsed_s,
+                   json_extract(response, '$.usage.prompt_tokens') AS tokens_in,
+                   json_extract(response, '$.usage.completion_tokens') AS tokens_out
+                   FROM calls WHERE run=? ORDER BY id""",
+                (self.run,),
+            )
+            return [dict(row) for row in rows]

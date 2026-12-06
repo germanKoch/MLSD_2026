@@ -50,7 +50,7 @@ class DiagnosticAgentTest(unittest.TestCase):
             self.assertNotIn(CASE["id"], json.dumps(messages))
             return report("checkout", "cpu", ["M01"])
 
-        result = run(CASE, "B2", chat, variant="fixed")
+        result = run(CASE, "B2", chat)
         self.assertEqual((result["status"], result["model_calls"]), ("ok", 1))
         self.assertEqual(
             [step["tool"] for step in result["tool_trace"]],
@@ -116,15 +116,12 @@ class DiagnosticAgentTest(unittest.TestCase):
         result = run(CASE, "agent", chat)
         self.assertEqual((result["status"], result["tool_calls"]), ("abstain", 12))
 
-    def test_ablations_forbid_tools_and_cross_incident_arguments(self):
-        with session(CASE, "no_traces") as request:
+    def test_tools_are_read_only_and_bound_to_one_incident(self):
+        with session(CASE) as request:
             tools = request("tools/list", {})["tools"]
-            self.assertEqual(
-                {t["name"] for t in tools},
-                {"query_metrics", "search_logs", "search_runbooks"},
-            )
+            self.assertTrue(all(tool["annotations"]["readOnlyHint"] for tool in tools))
             for tool, args in [
-                ("get_traces", {}),
+                ("other_tool", {}),
                 ("query_metrics", {"service": "unknown"}),
                 ("search_logs", {"path": "other-case"}),
                 ("query_metrics", {"start": -30000}),

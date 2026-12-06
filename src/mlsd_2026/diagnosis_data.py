@@ -1,11 +1,9 @@
 """Prepare read-only evidence for the RCAEval incident diagnosis experiment."""
 
 import argparse
-import hashlib
 import json
 import random
 import re
-from collections import Counter
 from pathlib import Path
 
 import numpy as np
@@ -76,16 +74,6 @@ def split_index(index):
     random.Random(712).shuffle(ids)
     rows["id"] = ids
     return rows
-
-
-def fit_b0(manifest):
-    dev = [row for row in manifest if row["split"] == "development"]
-    counts = Counter(row["service"] for row in dev)
-    faults = Counter(row["fault"] for row in dev)
-    # Alphabetical tie-breaking; catalogue includes services with zero prior.
-    return sorted(SERVICES, key=lambda s: (-counts[s], s)), min(
-        faults, key=lambda f: (-faults[f], f)
-    )
 
 
 def number(value):
@@ -203,7 +191,7 @@ def completed_spans(frame, signal_s):
     return spans
 
 
-def trace_graph(frame, id_width):
+def trace_graph(frame):
     parents = frame[["traceID", "spanID", "period", "service"]].rename(
         columns={"spanID": "parentSpanID"}
     )
@@ -219,17 +207,12 @@ def trace_graph(frame, id_width):
     matched = links.dropna(subset=["service"]).query("peer != service")
     edges = counts_by_period(matched, ["service", "peer"]).to_dict("records")
     for i, row in enumerate(edges, 1):
-        row["id"] = f"G{i:0{id_width}d}"
+        row["id"] = f"G{i:02}"
     edges.sort(key=lambda r: -abs(r["after"] - r["before"]))
     return edges, unresolved
 
 
 def summarize_traces(frame):
-    if "period" not in frame:
-        # Older callers supply relative seconds instead of a prepared period.
-        frame = completed_spans(
-            frame.assign(startTime=(frame.second * 1_000_000).round()), 0
-        )
     frame = frame.drop_duplicates(["traceID", "spanID"]).copy()
     frame["service"] = frame.serviceName.replace({"frontendservice": "frontend"})
     frame = frame[frame.service.isin(SERVICES)].copy()
@@ -270,7 +253,7 @@ def summarize_traces(frame):
 
     rows.sort(key=shift, reverse=True)
 
-    edges, unresolved = trace_graph(frame, 2)
+    edges, unresolved = trace_graph(frame)
     return rows, edges, unresolved
 
 
@@ -309,7 +292,7 @@ def case_evidence(folder, neutral_id, inject_time):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data", type=Path, default=Path("data/raw/rcaeval"))
-    parser.add_argument("--out", type=Path, default=Path("runs/initial_diagnosis"))
+    parser.add_argument("--out", type=Path, default=Path("runs/prepared"))
     parser.add_argument(
         "--splits",
         nargs="+",
@@ -343,13 +326,6 @@ def main():
         atomic_json(args.out / "cases" / f"{case.id}.json", result)
         if i == 1 or i % 12 == 0:
             print(f"Prepared {i}/{len(selected)}", flush=True)
-    provenance = {
-        "dataset_revision": revision,
-        "splits": args.splits,
-        "count": len(selected),
-        "source_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
-    }
-    atomic_json(args.out / "data_provenance.json", provenance)
 
 
 if __name__ == "__main__":

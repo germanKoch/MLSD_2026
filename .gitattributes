@@ -1,2 +1,0 @@
-# Preserve the byte-exact CSV produced by the transfer report.
-docs/incident-diagnosis/agent_v2/transfer.csv -text whitespace=cr-at-eol

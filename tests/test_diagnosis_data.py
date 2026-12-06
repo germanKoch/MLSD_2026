@@ -7,10 +7,18 @@ from pathlib import Path
 
 import pandas as pd
 
-from mlsd_2026.diagnosis_data import case_evidence
+from mlsd_2026.diagnosis_data import case_evidence, completed_spans
 
 
 class EvidenceBoundaryTest(unittest.TestCase):
+    def test_span_must_finish_in_the_same_window(self):
+        spans = pd.DataFrame(
+            {"startTime": [-2, -2, -2, 0, 0], "duration": [1, 2, 3, 5, 300_000_000]}
+        )
+        kept = completed_spans(spans, 0)
+        self.assertEqual(list(kept.index), [0, 3])
+        self.assertEqual(list(kept.period), ["before", "after"])
+
     def test_excludes_future_values_and_sanitizes_strings(self):
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)

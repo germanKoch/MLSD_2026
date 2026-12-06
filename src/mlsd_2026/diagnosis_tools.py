@@ -37,11 +37,6 @@ DESCRIPTIONS = {
     "get_service_graph": "List observed caller-to-callee edges and counts before/after. Coverage can be incomplete.",
     "search_runbooks": "Search generic diagnostic instructions using English symptoms or metric names (BM25).",
 }
-ABLATIONS = {
-    "no_logs": {"search_logs"},
-    "no_traces": {"get_traces", "get_service_graph"},
-    "no_runbooks": {"search_runbooks"},
-}
 
 
 def tokens(text):
@@ -64,11 +59,9 @@ def search_runbooks(query):
     return [record for _, record in sorted(result, key=lambda item: -item[0])]
 
 
-def tool_definitions(services, variant):
+def tool_definitions(services):
     definitions = []
     for name in SOURCES:
-        if name in ABLATIONS.get(variant, set()):
-            continue
         properties = {"limit": {"type": "integer", "minimum": 1, "maximum": 12}}
         if name != "search_runbooks":
             properties["service"] = {
@@ -135,9 +128,9 @@ def get_observations(case, name, args, definitions):
     return result
 
 
-def serve(case, variant):
+def serve(case):
     """JSON-RPC 2.0, MCP 2025-06-18 initialize / tools/list / tools/call."""
-    definitions = tool_definitions(case["services"], variant)
+    definitions = tool_definitions(case["services"])
     calls = 0
     initialized = False
     for line in sys.stdin:
@@ -182,7 +175,7 @@ def serve(case, variant):
 
 
 @contextmanager
-def session(case, variant):
+def session(case):
     """The child receives only this case, via a private anonymous descriptor."""
     with TemporaryFile(mode="w+") as snapshot:
         json.dump(case, snapshot)
@@ -192,8 +185,6 @@ def session(case, variant):
             str(Path(__file__).resolve()),
             "--fd",
             str(snapshot.fileno()),
-            "--variant",
-            variant,
         ]
         with subprocess.Popen(
             args,
@@ -237,7 +228,6 @@ def session(case, variant):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--fd", type=int, required=True)
-    parser.add_argument("--variant", default="balanced")
     opts = parser.parse_args()
     with open(opts.fd) as stream:
-        serve(json.load(stream), opts.variant)
+        serve(json.load(stream))
