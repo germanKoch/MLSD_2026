@@ -1,6 +1,7 @@
 """Diagnose one prepared Online Boutique incident and save the complete run."""
 
 import argparse
+import asyncio
 import hashlib
 import json
 import time
@@ -8,8 +9,14 @@ from pathlib import Path
 from uuid import uuid4
 
 from . import diagnosis_api as api
-from .diagnosis_agent import run
 from .diagnosis_data import atomic_json
+
+
+async def diagnose_with_model(case, method, chat):
+    from .diagnosis_agent import run
+
+    async with chat:
+        return await run(case, method, chat)
 
 
 def diagnose(path, method):
@@ -31,7 +38,7 @@ def diagnose(path, method):
     else:
         try:
             chat = api.Chat(run_id)
-            prediction = run(case, method, chat)
+            prediction = asyncio.run(diagnose_with_model(case, method, chat))
         except Exception as exc:
             prediction = {
                 "status": "error",

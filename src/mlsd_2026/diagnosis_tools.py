@@ -1,17 +1,20 @@
 """Five read-only tools bound to one incident, served over MCP stdio."""
 
-import argparse
+import asyncio
 import json
 import math
 import re
-import subprocess
 import sys
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import asynccontextmanager
 from pathlib import Path
-from tempfile import TemporaryFile
+from tempfile import TemporaryDirectory
 
-PROTOCOL = "2025-06-18"
+from agents.mcp import MCPServerStdio
+from mcp import types
+from mcp.server import Server
+from mcp.server.stdio import stdio_server
+
 MAX_TOOLS = 12
 
 # Generic diagnostic notes, frozen for all cases. No case IDs or gold annotations.
@@ -128,106 +131,82 @@ def get_observations(case, name, args, definitions):
     return result
 
 
-def serve(case):
-    """JSON-RPC 2.0, MCP 2025-06-18 initialize / tools/list / tools/call."""
+def tool_result(body):
+    return types.CallToolResult(
+        content=[types.TextContent(text=json.dumps(body, separators=(",", ":")))],
+        isError="error" in body,
+    )
+
+
+async def serve(case):
     definitions = tool_definitions(case["services"])
     calls = 0
-    initialized = False
-    for line in sys.stdin:
-        request = json.loads(line)
-        if "id" not in request:
-            continue
-        response = {"jsonrpc": "2.0", "id": request["id"]}
-        method, params = request.get("method"), request.get("params", {})
-        if method == "initialize":
-            initialized = True
-            response["result"] = {
-                "protocolVersion": PROTOCOL,
-                "capabilities": {"tools": {}},
-                "serverInfo": {"name": "incident-tools", "version": "1.0"},
-            }
-        elif method == "ping":
-            response["result"] = {}
-        elif initialized and method == "tools/list":
-            response["result"] = {"tools": definitions}
-        elif initialized and method == "tools/call":
-            calls += 1
-            try:
-                if calls > MAX_TOOLS:
-                    raise ValueError("Tool call limit reached")
-                observation = get_observations(
-                    case, params.get("name"), params.get("arguments", {}), definitions
-                )
-            except ValueError as exc:
-                observation = {"error": str(exc)}
-            response["result"] = {
-                "content": [
-                    {
-                        "type": "text",
-                        "text": json.dumps(observation, separators=(",", ":")),
-                    }
-                ],
-                "isError": "error" in observation,
-            }
-        else:
-            response["error"] = {"code": -32601, "message": "Unsupported method"}
-        print(json.dumps(response), flush=True)
+
+    async def list_tools(_context, _params):
+        return types.ListToolsResult(tools=definitions)
+
+    async def call_tool(_context, params):
+        nonlocal calls
+        if calls >= MAX_TOOLS:
+            return tool_result({"error": "Tool budget spent"})
+        calls += 1
+        try:
+            body = get_observations(case, params.name, params.arguments, definitions)
+        except ValueError as exc:
+            body = {"error": str(exc)}
+        return tool_result(body)
+
+    server = Server("incident-tools", on_list_tools=list_tools, on_call_tool=call_tool)
+    async with stdio_server() as (reader, writer):
+        await server.run(reader, writer, server.create_initialization_options())
 
 
-@contextmanager
-def session(case):
-    """The child receives only this case, via a private anonymous descriptor."""
-    with TemporaryFile(mode="w+") as snapshot:
-        json.dump(case, snapshot)
-        snapshot.seek(0)
-        args = [
-            sys.executable,
-            str(Path(__file__).resolve()),
-            "--fd",
-            str(snapshot.fileno()),
-        ]
-        with subprocess.Popen(
-            args,
-            pass_fds=(snapshot.fileno(),),
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            env={"PYTHONUTF8": "1"},
-        ) as server:
-            seq = 0
+class IncidentTools(MCPServerStdio):
+    def __init__(self, path):
+        super().__init__(
+            params={
+                "command": sys.executable,
+                "args": ["-I", str(Path(__file__).resolve()), str(path)],
+                "cwd": str(path.parent),
+            },
+            name="incident-tools",
+            cache_tools_list=True,
+        )
+        self.trace = []
 
-            def request(method, params):
-                nonlocal seq
-                seq += 1
-                message = {"jsonrpc": "2.0", "method": method, "params": params}
-                notification = method.startswith("notifications/")
-                if not notification:
-                    message["id"] = seq
-                server.stdin.write(json.dumps(message) + "\n")
-                server.stdin.flush()
-                if not notification:
-                    response = json.loads(server.stdout.readline())
-                    return response["result"]
+    async def call_tool(self, tool_name, arguments, meta=None):
+        # Multiple calls from one model turn can start before any of them returns.
+        if len(self.trace) >= MAX_TOOLS:
+            return tool_result({"error": "Tool budget spent"})
+        step = {"tool": tool_name, "arguments": arguments, "ids": [], "observation": {}}
+        self.trace.append(step)
+        try:
+            result = await super().call_tool(tool_name, arguments, meta)
+            body = json.loads(result.content[0].text)
+            step.update(
+                observation=body, ids=[row["id"] for row in body.get("records", [])]
+            )
+            return result
+        except (Exception, asyncio.CancelledError) as exc:
+            step["observation"] = {"error": type(exc).__name__}
+            raise
 
-            try:
-                request(
-                    "initialize",
-                    {
-                        "protocolVersion": PROTOCOL,
-                        "clientInfo": {"name": "diagnosis", "version": "1.0"},
-                        "capabilities": {},
-                    },
-                )
-                request("notifications/initialized", {})
-                yield request
-            finally:
-                server.stdin.close()
+    async def observe(self, name, args):
+        result = await self.call_tool(name, args)
+        return json.loads(result.content[0].text)
+
+
+@asynccontextmanager
+async def session(case):
+    with TemporaryDirectory() as directory:
+        path = Path(directory) / "window.json"
+        keys = ("services", "ranking", "metrics", "logs", "traces", "graph")
+        path.write_text(json.dumps({key: case[key] for key in keys}), encoding="utf-8")
+        async with IncidentTools(path) as server:
+            yield server
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--fd", type=int, required=True)
-    opts = parser.parse_args()
-    with open(opts.fd) as stream:
-        serve(json.load(stream))
+    with open(sys.argv[1]) as snapshot:
+        case = json.load(snapshot)
+    asyncio.run(serve(case))
