@@ -7,7 +7,13 @@ authors = [
     { name = "germankochnev", email = "kochgerm@gmail.com" }
 ]
 requires-python = ">=3.13"
-dependencies = []
+dependencies = [
+    "httpx2>=2.16,<3",
+    "mcp>=2.3,<3",
+    "openai>=3.65,<4",
+    "openai-agents>=0.26.2,<0.27",
+    "pydantic>=2.12,<3",
+]
 
 [project.scripts]
 mlsd-2026 = "mlsd_2026:main"
