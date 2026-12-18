@@ -10,9 +10,11 @@ from unittest.mock import patch
 
 import httpx2 as httpx
 
-from mlsd_2026 import diagnosis_api as api
-from mlsd_2026.diagnosis_experiment import diagnose
-from mlsd_2026.diagnosis_tools import session
+from mlsd_2026 import storage
+from mlsd_2026.diagnosis.models import ModelIncident
+from mlsd_2026.diagnosis.service import diagnose
+from mlsd_2026.diagnosis.tools import session
+from mlsd_2026.llm import client as api
 
 CASE = {
     "id": "private-case-name",
@@ -52,7 +54,7 @@ class DiagnosticAgentTest(unittest.TestCase):
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.case = folder / "case.json"
         self.case.write_text(json.dumps(CASE))
-        self.enterContext(patch.object(api, "WORK", folder / "runs"))
+        self.enterContext(patch.object(storage, "WORK", folder / "runs"))
 
     def diagnose(self, method, *answers):
         self.requests = []
@@ -106,11 +108,11 @@ class DiagnosticAgentTest(unittest.TestCase):
                 return_value=httpx.MockTransport(provider),
             ) as network,
         ):
-            path, status = diagnose(self.case, method)
+            report = diagnose(self.case, method)
             if method == "B1":
                 network.assert_not_called()
-        result = json.loads(path.read_text())
-        self.assertEqual(status, result["prediction"]["status"], result["prediction"])
+        result = json.loads(storage.report_path(report.run).read_text())
+        self.assertEqual(report.prediction.status, result["prediction"]["status"])
         self.assertEqual(len(self.requests), len(answers))
         self.assertEqual(len(result["calls"]), len(answers))
         return result
@@ -126,6 +128,11 @@ class DiagnosticAgentTest(unittest.TestCase):
         self.assertNotEqual(first["run"], second["run"])
         self.assertEqual(first["prediction"]["service"], "checkout")
         self.assertEqual((first["tokens_in"], first["cost_usd"]), (0, 0))
+
+    def test_unknown_method_cannot_start_a_model_call(self):
+        with patch.object(api, "Chat") as chat, self.assertRaises(KeyError):
+            diagnose(self.case, "B3")
+        chat.assert_not_called()
 
     def test_fixed_baseline(self):
         result = self.diagnose("B2", report("checkout", "cpu", ["M01"]))
@@ -219,13 +226,14 @@ class DiagnosticAgentTest(unittest.TestCase):
         result = self.diagnose("agent", {"tool_calls": [call("get_traces", {})]}, 503)
         prediction = result["prediction"]
         self.assertEqual(prediction["status"], "error")
+        self.assertEqual(prediction["invalid_evidence"], [])
         self.assertIsNone(prediction["service"])
         self.assertEqual(prediction["tool_trace"][0]["observation"]["records"], [])
         self.assertGreater(result["unconfirmed_usd"], 0)
 
     def test_tools_are_read_only_and_bound_to_one_incident(self):
         async def check():
-            async with session(CASE) as server:
+            async with session(ModelIncident.model_validate(CASE)) as server:
                 tools = await server.list_tools()
                 self.assertTrue(all(tool.annotations.read_only_hint for tool in tools))
                 for name, args in [

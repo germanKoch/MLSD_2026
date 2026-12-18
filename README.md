@@ -25,6 +25,8 @@ curl -sS http://127.0.0.1:8000/v1/diagnose -H 'Content-Type: application/json' \
 
 В ответе `prediction` содержит диагноз и его статус, `observations` - измерения по ссылкам, `markdown` - текст для карточки инцидента. Для вызова GPT-4.1-mini задайте `OPENROUTER_API_KEY` при запуске сервера и выберите `"method":"B2"` или `"method":"agent"`.
 
+Откройте [Swagger UI](http://127.0.0.1:8000/docs), чтобы посмотреть схему ответа FastAPI и отправить запрос для `ob-001` с методом `B1`.
+
 ### Измерить нагрузку
 
 Эта команда отправит работающему сервису 500 запросов B1 от четырёх клиентов. Скрипт запишет результаты в новый CSV, по строке на запрос.
@@ -67,3 +69,7 @@ uv run --frozen mlsd-2026 runs/example/cases/ob-001.json --method B1
 uv run --frozen --group eda python scripts/download_rcaeval.py
 uv run --frozen --group eda python -m mlsd_2026.diagnosis_data --splits validation test
 ```
+
+## Как устроен инференс
+
+[HTTP-сервис](src/mlsd_2026/inference.py) и [CLI](src/mlsd_2026/cli.py) вызывают одну [функцию диагностики](src/mlsd_2026/diagnosis/service.py). [Модели Pydantic](src/mlsd_2026/diagnosis/models.py) проверяют окно инцидента и отчёт. В пакете [diagnosis](src/mlsd_2026/diagnosis/) собраны B1, B2, агент и инструменты MCP. Пакет [llm](src/mlsd_2026/llm/) содержит клиент OpenAI и журнал расходов в SQLite.

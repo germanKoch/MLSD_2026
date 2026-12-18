@@ -8,17 +8,18 @@ authors = [
 ]
 requires-python = ">=3.13"
 dependencies = [
+    "fastapi>=0.120,<1",
     "httpx2>=2.16,<3",
     "mcp>=2.3,<3",
     "openai>=3.65,<4",
     "openai-agents>=0.26.2,<0.27",
     "pydantic>=2.12,<3",
-    "starlette>=1.10,<2",
+    "python-dotenv>=1,<2",
     "uvicorn>=0.55,<1",
 ]
 
 [project.scripts]
-mlsd-2026 = "mlsd_2026:main"
+mlsd-2026 = "mlsd_2026.cli:main"
 
 [build-system]
 requires = ["uv_build>=0.12.5,<0.13.0"]
@@ -27,6 +28,8 @@ build-backend = "uv_build"
 [tool.ruff]
 target-version = "py313"
 line-length = 88
+extend-exclude = [".agents/skills/humanizer-ru"]
+force-exclude = true
 
 [tool.ruff.lint]
 select = ["E4", "E7", "E9", "F", "I", "UP"]

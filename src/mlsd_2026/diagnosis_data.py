@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from . import atomic_json
+from .storage import atomic_json
 
 REVISION = "afeacb11bcc94dadfd1c8f483ee4377b2b8b614e"
 SERVICES = sorted(
