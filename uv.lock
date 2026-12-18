@@ -1091,6 +1091,8 @@ dependencies = [
     { name = "openai" },
     { name = "openai-agents" },
     { name = "pydantic" },
+    { name = "starlette" },
+    { name = "uvicorn" },
 ]
 
 [package.dev-dependencies]
@@ -1116,6 +1118,8 @@ requires-dist = [
     { name = "openai", specifier = ">=3.65,<4" },
     { name = "openai-agents", specifier = ">=0.26.2,<0.27" },
     { name = "pydantic", specifier = ">=2.12,<3" },
+    { name = "starlette", specifier = ">=1.10,<2" },
+    { name = "uvicorn", specifier = ">=0.55,<1" },
 ]
 
 [package.metadata.requires-dev]

@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import time
 from typing import Literal
 
 from agents import Agent, ModelSettings, OpenAIChatCompletionsModel, RunConfig, Runner
@@ -34,8 +35,8 @@ def parse_report(content, services, trace):
     if not isinstance(content, str):
         raise InvalidReport("No text report")
     text = content.strip()
-    if text.startswith("```") and text.endswith("```"):
-        text = "\n".join(text.splitlines()[1:-1])
+    if text.startswith("```"):
+        text = text.partition("\n")[2].removesuffix("```")
     report = Diagnosis.model_validate(json.loads(text), strict=True)
     abstain = report.service is None and report.fault is None
     if not abstain and (report.service not in services or report.fault is None):
@@ -152,7 +153,8 @@ async def run(case, method, chat):
     trace = []
     raw_report = None
     try:
-        async with asyncio.timeout(120), session(case) as server:
+        remaining = chat.start + 120 - time.monotonic()
+        async with asyncio.timeout(remaining), session(case) as server:
             trace = server.trace
             diagnose = fixed_report if method == "B2" else agent_report
             raw_report = await diagnose(server, chat, user_input)

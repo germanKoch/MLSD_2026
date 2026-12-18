@@ -147,6 +147,12 @@ class DiagnosticAgentTest(unittest.TestCase):
         self.assertEqual((result["cost_usd"], result["unconfirmed_usd"]), (0.00015, 0))
         self.assertGreater(result["elapsed_s"], 0)
 
+    def test_complete_json_without_closing_markdown_fence(self):
+        answer = report("checkout", "cpu", ["M01"])
+        answer["content"] = "```json\n" + answer["content"]
+        result = self.diagnose("B2", answer)
+        self.assertEqual(result["prediction"]["status"], "ok")
+
     def test_adaptive_queries_across_rounds(self):
         result = self.diagnose(
             "agent",
