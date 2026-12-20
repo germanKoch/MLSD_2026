@@ -23,14 +23,20 @@ def baseline(case: BaselineIncident) -> dict:
     }
 
 
-def diagnose(path: Path, method: Method, expected_id: str | None = None) -> Report:
+def diagnose(
+    path: Path,
+    method: Method,
+    expected_id: str | None = None,
+    *,
+    run: str | None = None,
+) -> Report:
     start = time.monotonic()
     raw = path.read_bytes()
     case = SCHEMAS[method].model_validate_json(raw)
     if expected_id is not None and case.id != expected_id:
         raise ValueError("Mismatched incident ID")
 
-    run = uuid4().hex
+    run = run or uuid4().hex
     if isinstance(case, ModelIncident):
         from .agent import run_model
 

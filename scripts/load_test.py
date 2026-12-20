@@ -1,87 +1,114 @@
-"""Measure closed-loop HTTP latency and throughput for prepared incidents."""
+"""Measure Kafka acknowledgement and end-to-end diagnosis latency."""
 
 import argparse
-import asyncio
 import csv
 import math
 from collections import Counter
+from contextlib import closing
 from pathlib import Path
 from time import perf_counter
+from uuid import uuid4
 
-import httpx2 as httpx
+from confluent_kafka import Consumer, KafkaException, TopicPartition
 
-COMPLETED = {"ok", "partial", "abstain"}
-
-
-async def request(client, url, method, incident):
-    payload = {"incident_id": incident, "method": method}
-    try:
-        response = await client.post(url, json=payload)
-    except httpx.HTTPError as error:
-        return 0, type(error).__name__, {}
-    code = response.status_code
-    try:
-        report = response.json()
-        status = report["prediction"]["status"]
-        if (
-            report["id"] == incident
-            and report["method"] == method
-            and report["run"]
-            and (code != 200 or status in COMPLETED)
-        ):
-            return code, status, report
-    except (ValueError, KeyError, TypeError):
-        pass
-    return code, "invalid_response" if code == 200 else "http_error", {}
+from mlsd_2026.diagnosis.models import DiagnosisRequest, DiagnosisResponse
+from mlsd_2026.messaging.kafka import BROKERS, REQUESTS, RESPONSES, producer
 
 
-async def run(args, cases):
-    queue = iter(range(args.requests))
+def follow_responses(consumer):
+    partitions = (
+        consumer.list_topics(RESPONSES, timeout=10).topics[RESPONSES].partitions
+    )
+    if not partitions:
+        raise RuntimeError(f"No partitions for {RESPONSES}")
+    offsets = []
+    for index in partitions:
+        partition = TopicPartition(RESPONSES, index)
+        _, end = consumer.get_watermark_offsets(partition, timeout=10)
+        offsets.append(TopicPartition(RESPONSES, index, end))
+    consumer.assign(offsets)
+
+
+def run(args, cases, writer, consumer):
+    client = producer()
+    client.list_topics(REQUESTS, timeout=10)
+    follow_responses(consumer)
+    pending = {}
+    acks = {}
     counts = Counter()
     latencies = []
-    cost = duration = 0
+    cost = sent = 0
 
-    async def worker():
-        nonlocal cost, duration
-        for index in queue:
-            incident = cases[index % len(cases)]
-            start = perf_counter() - origin
-            code, status, report = await request(
-                client, args.url, args.method, incident
-            )
-            duration = perf_counter() - origin
-            ms = round(1000 * (duration - start), 4)
-            counts[code, status] += 1
-            if code == 200 and status in COMPLETED:
-                latencies.append(ms)
-            cost += report.get("cost_usd", 0)
-            writer.writerow(
-                [
-                    args.method,
-                    args.concurrency,
-                    incident,
-                    report.get("run"),
-                    round(start, 6),
-                    round(duration, 6),
-                    ms,
-                    code,
-                    status,
-                    report.get("cost_usd"),
-                    report.get("unconfirmed_usd"),
-                ]
-            )
+    def delivered(error, message):
+        if error:
+            raise KafkaException(error)
+        acks[message.key()] = message.latency() * 1000
 
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    limits = httpx.Limits(max_connections=args.concurrency)
-    async with httpx.AsyncClient(timeout=130, limits=limits, trust_env=False) as client:
-        with args.out.open("x", newline="") as stream:
-            writer = csv.writer(stream, lineterminator="\n")
-            writer.writerow(
-                "method concurrency id run start_s finish_s latency_ms http status cost_usd unconfirmed_usd".split()
+    origin = perf_counter()
+    while sent < args.requests or pending:
+        while sent < args.requests and len(pending) < args.concurrency:
+            request = DiagnosisRequest(
+                request_id=uuid4(),
+                incident_id=cases[sent % len(cases)],
+                method=args.method,
             )
-            origin = perf_counter()
-            await asyncio.gather(*(worker() for _ in range(args.concurrency)))
+            key = str(request.request_id).encode()
+            pending[key] = (request, perf_counter())
+            client.produce(
+                REQUESTS,
+                key=key,
+                value=request.model_dump_json(),
+                on_delivery=delivered,
+            )
+            sent += 1
+        if len(acks) < len(pending):
+            client.poll(0.001)
+        if perf_counter() - next(iter(pending.values()))[1] > 150:
+            raise TimeoutError(f"Missing replies for {len(pending)} requests")
+        message = consumer.poll(0.1 if len(acks) == len(pending) else 0)
+        if message is None:
+            continue
+        if message.error():
+            raise KafkaException(message.error())
+        key = message.key()
+        if key not in pending:
+            continue
+        request, start = pending.pop(key)
+        reply = DiagnosisResponse.model_validate_json(message.value())
+        report = reply.result
+        if reply.request_id != request.request_id or (
+            report
+            and (report.id != request.incident_id or report.method != request.method)
+        ):
+            raise ValueError("Unexpected response")
+        finish = perf_counter()
+        if key not in acks:
+            client.flush(20)
+        latency = (finish - start) * 1000
+        status = reply.error or report.prediction.status
+        counts[status] += 1
+        if reply.status == "completed":
+            latencies.append(latency)
+        cost += report.cost_usd if report else 0
+        writer.writerow(
+            [
+                args.method,
+                args.concurrency,
+                request.incident_id,
+                request.request_id,
+                report.run if report else None,
+                round(start - origin, 6),
+                round(finish - origin, 6),
+                round(acks.pop(key), 4),
+                round(latency, 4),
+                report.elapsed_s if report else None,
+                status,
+                report.cost_usd if report else None,
+                report.unconfirmed_usd if report else None,
+            ]
+        )
 
+    duration = finish - origin
     print(dict(counts))
     print(f"{duration:.6f} s, {len(latencies) / duration:.3f} completed/s, ${cost:.9f}")
     latencies.sort()
@@ -93,7 +120,6 @@ async def run(args, cases):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--url", default="http://127.0.0.1:8000/v1/diagnose")
     parser.add_argument("--method", choices=["B1", "B2", "agent"], default="B1")
     parser.add_argument("--cases", type=Path, default=Path("runs/prepared/cases"))
     parser.add_argument("--requests", type=int, default=100)
@@ -105,4 +131,18 @@ if __name__ == "__main__":
         parser.error(f"No prepared cases in {args.cases}")
     if not 1 <= args.concurrency <= args.requests:
         parser.error("Expected 1 <= concurrency <= requests")
-    asyncio.run(run(args, cases))
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    config = {
+        "bootstrap.servers": BROKERS,
+        "group.id": "diagnosis-load",
+        "enable.auto.commit": False,
+    }
+    with (
+        args.out.open("x", newline="") as stream,
+        closing(Consumer(config)) as consumer,
+    ):
+        writer = csv.writer(stream, lineterminator="\n")
+        writer.writerow(
+            "method concurrency id request_id run start_s finish_s ack_ms latency_ms elapsed_s status cost_usd unconfirmed_usd".split()
+        )
+        run(args, cases, writer, consumer)

@@ -8,6 +8,7 @@ authors = [
 ]
 requires-python = ">=3.13"
 dependencies = [
+    "confluent-kafka>=2.10,<3",
     "fastapi>=0.120,<1",
     "httpx2>=2.16,<3",
     "mcp>=2.3,<3",

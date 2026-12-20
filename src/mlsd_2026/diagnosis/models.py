@@ -1,9 +1,17 @@
 from typing import Literal
+from uuid import UUID
 
-from pydantic import BaseModel, Field, computed_field
+from pydantic import BaseModel, ConfigDict, Field, computed_field
 
 Method = Literal["B1", "B2", "agent"]
 Fault = Literal["cpu", "mem", "disk", "delay", "loss", "socket"]
+
+
+class DiagnosisRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    request_id: UUID
+    incident_id: str = Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
+    method: Method
 
 
 class Incident(BaseModel):
@@ -74,3 +82,13 @@ class Report(BaseModel):
             lines.append("Наблюдения - " + ", ".join(self.observations))
         lines.extend(f"- {check}" for check in p.checks)
         return "\n\n".join(lines)
+
+
+class DiagnosisResponse(BaseModel):
+    request_id: UUID | None
+    status: Literal["completed", "failed"]
+    result: Report | None = None
+    error: str | None = None
+
+    def payload(self) -> str:
+        return self.model_dump_json(exclude_unset=True)
