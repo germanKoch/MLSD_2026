@@ -9,6 +9,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from .storage import atomic_json
+
 REVISION = "afeacb11bcc94dadfd1c8f483ee4377b2b8b614e"
 SERVICES = sorted(
     "adservice cartservice checkoutservice currencyservice emailservice frontend "
@@ -45,15 +47,6 @@ KNOWN_METHODS = set(
     "GetAds AddItem GetQuote PlaceOrder Charge ShipOrder EmptyCart SendOrderConfirmation "
     "Export Check".split()
 )
-
-
-def atomic_json(path, value):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(
-        json.dumps(value, ensure_ascii=False, indent=1, allow_nan=False) + "\n"
-    )
-    tmp.replace(path)
 
 
 def split_index(index):
