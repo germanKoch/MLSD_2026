@@ -5,14 +5,17 @@ import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
-from mlsd_2026 import storage
+from fastapi import Response
+
+from mlsd_2026 import inference, storage
 from mlsd_2026.diagnosis.facade import DiagnosisFacade
+from mlsd_2026.diagnosis.models import DiagnosisResponse
 from mlsd_2026.diagnosis.service import diagnose
 from mlsd_2026.llm import client, ledger
-from mlsd_2026.messaging import repository
+from mlsd_2026.messaging import consumer, repository
 
 
 class FacadeTest(unittest.TestCase):
@@ -119,39 +122,178 @@ class FacadeTest(unittest.TestCase):
             run.assert_called_once()
         self.assertEqual(len({r.result.run for r in replies}), 1)
 
-    def test_batch_keeps_key_order_and_runs_distinct_keys_in_parallel(self):
+    def test_health_needs_one_readable_matching_window(self):
+        self.enterContext(patch.object(inference, "CASES", self.cases))
+        worker = Mock()
+        worker.ready.return_value = True
+        self.enterContext(
+            patch.object(inference.app.state, "worker", worker, create=True)
+        )
+        (self.cases / "wrong.json").write_bytes(self.window.read_bytes())
+        target = self.cases / "other"
+        target.write_bytes(self.window.read_bytes())
+        self.window.unlink()
+        self.window.symlink_to(target)
+
+        def check(ready):
+            response = Response()
+            self.assertEqual(inference.health(response), {"ready": ready})
+            self.assertEqual(response.status_code, 200 if ready else 503)
+
+        check(False)
+        self.window.unlink()
+        for bad in ["{", "{}", json.dumps({**self.case, "metrics": [{}]})]:
+            self.window.write_text(bad)
+            check(False)
+        self.window.write_bytes(target.read_bytes())
+        check(True)
+        worker.ready.return_value = False
+        check(False)
+        self.chat.assert_not_called()
+
+    def test_mount_or_window_failure_allows_retry_with_same_id(self):
+        for failure in ("mount", "json"):
+            with self.subTest(failure=failure):
+                key = str(uuid4())
+                offline = self.cases.with_name("offline")
+                if failure == "mount":
+                    self.cases.rename(offline)
+                else:
+                    self.window.write_text("{")
+                reply = self.send(key=key)
+                self.assertEqual(reply.error, "unavailable_window_or_storage")
+                repository.published([reply])
+                if failure == "mount":
+                    offline.rename(self.cases)
+                else:
+                    self.window.write_text(json.dumps(self.case))
+                self.assertEqual(self.send(key=key).status, "completed")
+
+    def worker_with_messages(self, records):
+        self.enterContext(patch.object(consumer, "producer"))
+        worker = consumer.Worker(self.facade)
+        worker.workers = 4
+        messages = []
+        for offset, (key, incident) in enumerate(records, start=10):
+            msg = Mock()
+            msg.error.return_value = None
+            msg.partition.return_value = 0
+            msg.offset.return_value = offset
+            msg.key.return_value = str(key).encode()
+            msg.value.return_value = json.dumps(
+                dict(request_id=str(key), incident_id=incident, method="B1")
+            ).encode()
+            messages.append(msg)
+
+        def read(count, timeout):
+            result = messages[:count]
+            del messages[:count]
+            if not messages:
+                worker.stop.set()
+            return result
+
+        reader = Mock()
+        reader.consume.side_effect = read
+        reader.commit.return_value = []
+        return worker, reader
+
+    def test_fast_replies_do_not_skip_slow_offsets_or_reorder_same_uuid(self):
         first, other = uuid4(), uuid4()
-
-        def record(key, incident):
-            body = dict(request_id=str(key), incident_id=incident, method="B1")
-            return str(key).encode(), json.dumps(body).encode()
-
-        records = [
-            record(first, "ob-001"),
-            record(first, "ob-002"),
-            record(other, "ob-001"),
-            record(first.hex, "ob-001"),
-        ]
-        started = threading.Barrier(2, timeout=3)
+        worker, reader = self.worker_with_messages(
+            [
+                (first, "ob-001"),
+                (first, "ob-002"),
+                (other, "ob-001"),
+                (first.hex, "ob-001"),
+            ]
+        )
+        sent = []
+        released = threading.Event()
         handle = self.facade.handle
 
-        def synchronized(key, payload):
-            if (key, payload) in (records[0], records[2]):
-                started.wait()
+        def slow_first(key, payload):
+            if key == str(first).encode() and not released.wait(3):
+                self.fail("Fast reply blocked by another UUID")
             return handle(key, payload)
 
-        with (
-            patch.object(self.facade, "handle", side_effect=synchronized),
-            ThreadPoolExecutor(max_workers=2) as pool,
-        ):
-            original, conflict, independent, replay = self.facade.handle_batch(
-                pool, records
-            )
+        def publish(client, topic, records):
+            for key, body in records:
+                reply = DiagnosisResponse.model_validate_json(body)
+                if reply.request_id == other:
+                    released.set()
+                sent.append(reply)
 
+        with (
+            patch.object(self.facade, "handle", side_effect=slow_first),
+            patch.object(consumer, "publish", side_effect=publish),
+            ThreadPoolExecutor(max_workers=4) as pool,
+        ):
+            worker.process(reader, pool, threading.Event())
+
+        independent, original, conflict, replay = sent
+        self.assertEqual(independent.request_id, other)
         self.assertEqual(original.result.id, "ob-001")
         self.assertEqual(conflict.error, "request_conflict")
-        self.assertEqual(independent.request_id, other)
         self.assertEqual(replay, original)
+        committed = [
+            c.kwargs["offsets"][0].offset for c in reader.commit.call_args_list
+        ]
+        self.assertEqual(committed, [10, 11, 13, 14])
+
+    def test_free_slot_serves_next_request_while_slow_one_is_running(self):
+        keys = [uuid4() for _ in range(3)]
+        worker, reader = self.worker_with_messages([(key, "ob-001") for key in keys])
+        worker.workers = 2
+        last_sent = threading.Event()
+        handle = self.facade.handle
+
+        def wait_for_last(key, payload):
+            if key == str(keys[0]).encode() and not last_sent.wait(3):
+                self.fail("Free worker did not pick up a new request")
+            return handle(key, payload)
+
+        def publish(client, topic, records):
+            for key, _ in records:
+                if key == str(keys[-1]).encode():
+                    last_sent.set()
+
+        with (
+            patch.object(self.facade, "handle", side_effect=wait_for_last),
+            patch.object(consumer, "publish", side_effect=publish),
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            worker.process(reader, pool, threading.Event())
+        committed = [
+            c.kwargs["offsets"][0].offset for c in reader.commit.call_args_list
+        ]
+        self.assertEqual(committed, [10, 10, 13])
+
+    def test_no_commit_on_failed_delivery(self):
+        key = uuid4()
+        worker, reader = self.worker_with_messages([(key, "ob-001")])
+        with (
+            patch.object(consumer, "publish", side_effect=TimeoutError),
+            ThreadPoolExecutor(max_workers=1) as pool,
+            self.assertRaises(TimeoutError),
+        ):
+            worker.process(reader, pool, threading.Event())
+        reader.commit.assert_not_called()
+        with repository.database() as db:
+            row = db.execute("SELECT status FROM requests").fetchone()
+            self.assertEqual(row["status"], "completed")
+        with patch("mlsd_2026.diagnosis.facade.diagnose") as model:
+            self.assertEqual(self.send(key=str(key)).status, "completed")
+            model.assert_not_called()
+
+    def test_revocation_leaves_messages_for_new_owner(self):
+        worker, reader = self.worker_with_messages([(uuid4(), "ob-001")])
+        revoked = threading.Event()
+        revoked.set()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            worker.process(reader, pool, revoked)
+        reader.commit.assert_not_called()
+        with repository.database() as db:
+            self.assertIsNone(db.execute("SELECT * FROM requests").fetchone())
 
     def test_independent_requests_run_in_parallel(self):
         started, release = threading.Event(), threading.Event()

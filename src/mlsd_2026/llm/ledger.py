@@ -18,6 +18,10 @@ class BudgetError(RuntimeError):
     pass
 
 
+class SpendingLimit(BudgetError):
+    """A new reservation would exceed the project or per-incident limit."""
+
+
 def nanos(value) -> int:
     cost = Decimal(str(value))
     if not cost.is_finite() or cost < 0:
@@ -68,12 +72,10 @@ def reserve(run: str, bound: int, request: bytes) -> int:
             {"run": run},
         ).fetchone()
         prior = db.execute("SELECT prior FROM budget WHERE id = 1").fetchone()[0]
-        if (
-            disputed
-            or prior + spent + bound > PROJECT_CAP
-            or current + bound > CASE_CAP
-        ):
-            raise BudgetError("Project or incident spending limit")
+        if disputed:
+            raise BudgetError("Unresolved charge")
+        if prior + spent + bound > PROJECT_CAP or current + bound > CASE_CAP:
+            raise SpendingLimit("Project or incident spending limit")
         return db.execute(
             "INSERT INTO calls(run,reserved,status,request) VALUES(?,?,'reserved',?)",
             (run, bound, request.decode()),

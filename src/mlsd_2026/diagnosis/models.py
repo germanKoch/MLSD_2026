@@ -1,24 +1,34 @@
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, computed_field
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, computed_field
 
 Method = Literal["B1", "B2", "agent"]
 Fault = Literal["cpu", "mem", "disk", "delay", "loss", "socket"]
+IncidentId = Annotated[str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")]
+
+
+def with_id(record: dict) -> dict:
+    if not isinstance(record.get("id"), str) or not record["id"].strip():
+        raise ValueError("Missing observation ID")
+    return record
+
+
+Observation = Annotated[dict, AfterValidator(with_id)]
 
 
 class DiagnosisRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     request_id: UUID
-    incident_id: str = Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
+    incident_id: IncidentId
     method: Method
 
 
 class Incident(BaseModel):
-    id: str
+    id: IncidentId
     window: dict
     ranking: list[str] = Field(min_length=1)
-    metrics: list[dict]
+    metrics: list[Observation]
 
 
 class BaselineIncident(Incident):
@@ -27,9 +37,13 @@ class BaselineIncident(Incident):
 
 class ModelIncident(Incident):
     services: list[str] = Field(min_length=1)
-    logs: list[dict]
-    traces: list[dict]
-    graph: list[dict]
+    logs: list[Observation]
+    traces: list[Observation]
+    graph: list[Observation]
+
+
+class PreparedIncident(ModelIncident, BaselineIncident):
+    """A window usable by all three diagnosis methods."""
 
 
 class Diagnosis(BaseModel):
@@ -77,9 +91,9 @@ class Report(BaseModel):
         if p.explanation:
             lines.append(p.explanation)
         if p.alternatives:
-            lines.append("Другие кандидаты - " + ", ".join(p.alternatives))
+            lines.append("Другие кандидаты — " + ", ".join(p.alternatives))
         if self.observations:
-            lines.append("Наблюдения - " + ", ".join(self.observations))
+            lines.append("Наблюдения — " + ", ".join(self.observations))
         lines.extend(f"- {check}" for check in p.checks)
         return "\n\n".join(lines)
 

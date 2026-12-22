@@ -15,6 +15,7 @@ from mlsd_2026.diagnosis.models import ModelIncident
 from mlsd_2026.diagnosis.service import diagnose
 from mlsd_2026.diagnosis.tools import session
 from mlsd_2026.llm import client as api
+from mlsd_2026.llm import ledger
 
 CASE = {
     "id": "private-case-name",
@@ -221,6 +222,17 @@ class DiagnosticAgentTest(unittest.TestCase):
                     (prediction["tool_calls"], prediction["model_calls"]),
                     (dispatched, len(turns) + 1),
                 )
+
+    def test_spending_limit_stops_before_sending_a_paid_request(self):
+        with patch.object(ledger, "PROJECT_CAP", ledger.ARCHIVED_SPEND):
+            for method in ("B2", "agent"):
+                with self.subTest(method=method):
+                    result = self.diagnose(method)
+                    prediction = result["prediction"]
+                    self.assertEqual(prediction["status"], "over_limit")
+                    self.assertEqual(prediction["error"], "SpendingLimit")
+                    self.assertEqual(result["cost_usd"], 0)
+                    self.assertEqual(prediction["model_calls"], 0)
 
     def test_interrupted_execution_retains_trace_and_pending_cost(self):
         result = self.diagnose("agent", {"tool_calls": [call("get_traces", {})]}, 503)

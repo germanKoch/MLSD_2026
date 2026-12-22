@@ -6,7 +6,7 @@ from threading import Thread
 
 from fastapi import FastAPI, Response
 
-from .diagnosis.facade import DiagnosisFacade, is_window
+from .diagnosis.facade import DiagnosisFacade, has_valid_window
 from .messaging import repository
 from .messaging.consumer import Worker
 
@@ -31,11 +31,7 @@ app = FastAPI(lifespan=lifespan, openapi_url=None)
 
 @app.api_route("/health", methods=["GET", "HEAD"])
 def health(response: Response) -> dict[str, bool]:
-    ready = (
-        app.state.worker.ready()
-        and repository.ready()
-        and any(is_window(path) for path in CASES.glob("*.json"))
-    )
+    ready = app.state.worker.ready() and repository.ready() and has_valid_window(CASES)
     if not ready:
         response.status_code = 503
     return {"ready": ready}

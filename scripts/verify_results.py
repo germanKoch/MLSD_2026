@@ -1,5 +1,6 @@
 """Recalculate the main diagnostic metrics from the two published archives, offline."""
 
+import argparse
 import hashlib
 import json
 import tarfile
@@ -71,7 +72,49 @@ def scored_trial(truth, trial):
     )
 
 
-def initial_results():
+def frozen_trials(data, split):
+    frozen = data["frozen.json"]
+    variants = {"B2": "fixed", "agent": frozen["variant"]}
+    for name, trial in data.items():
+        if (
+            name.startswith(f"trials/{split}/")
+            and trial["model"] == frozen["model"]
+            and trial["variant"] == variants[trial["method"]]
+        ):
+            yield trial
+
+
+def show_incident(data, incident):
+    """Display frozen test predictions without sending data to the model."""
+    truth = next(
+        (
+            r
+            for r in data["manifest.json"]
+            if r["id"] == incident and r["split"] == "test"
+        ),
+        None,
+    )
+    if truth is None:
+        raise SystemExit(f"No archived test incident: {incident}")
+    case = data[f"cases/{incident}.json"]
+    print(f"{incident} · reference — {truth['service']} / {truth['fault']}")
+    print(f"B1 — {case['ranking'][0]} / {case['b1_fault']}")
+    methods = defaultdict(list)
+    for trial in frozen_trials(data, "test"):
+        if trial["id"] == incident:
+            methods[trial["method"]].append(trial["prediction"])
+    for method, predictions in sorted(methods.items()):
+        for i, p in enumerate(predictions, 1):
+            print(
+                f"{method} #{i} · {p['status']} — {p.get('service')} / {p.get('fault')}"
+            )
+            print("  " + ", ".join(p.get("evidence") or []))
+        print(predictions[0].get("explanation", ""))
+        for check in predictions[0].get("checks", []):
+            print(f"  - {check}")
+
+
+def initial_results(incident_id=None):
     data = load_archive(
         DOCS / "experiment.tar.gz",
         INITIAL,
@@ -83,7 +126,9 @@ def initial_results():
             "trials/validation/",
         ),
     )
-    manifest, frozen = data["manifest.json"], data["frozen.json"]
+    if incident_id:
+        return show_incident(data, incident_id)
+    manifest = data["manifest.json"]
     development = [r for r in manifest if r["split"] == "development"]
     counts = Counter(r["service"] for r in development)
     b0 = sorted(counts, key=lambda service: (-counts[service], service))
@@ -96,15 +141,8 @@ def initial_results():
             case = data[f"cases/{incident}.json"]
             rows["B0"].append((truth, b0, b0_fault, None, 0))
             rows["B1"].append((truth, case["ranking"], case["b1_fault"], None, 0))
-        for name, trial in data.items():
-            if (
-                name.startswith(f"trials/{split}/")
-                and trial["model"] == frozen["model"]
-            ):
-                method = trial["method"]
-                variant = "fixed" if method == "B2" else frozen["variant"]
-                if trial["variant"] == variant:
-                    rows[method].append(scored_trial(labels[trial["id"]], trial))
+        for trial in frozen_trials(data, split):
+            rows[trial["method"]].append(scored_trial(labels[trial["id"]], trial))
         for method in ("B0", "B1", "B2", "agent"):
             print_scores(f"OB {split}", method, rows[method])
 
@@ -134,6 +172,14 @@ def transfer_results():
 
 
 if __name__ == "__main__":
-    print("Sample         Arm      N AC@1 AC@3 Joint   p50_s USD/run")
-    initial_results()
-    transfer_results()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--incident", help="Show one archived Online Boutique test case"
+    )
+    args = parser.parse_args()
+    if args.incident:
+        initial_results(args.incident)
+    else:
+        print("Sample         Arm      N AC@1 AC@3 Joint   p50_s USD/run")
+        initial_results()
+        transfer_results()

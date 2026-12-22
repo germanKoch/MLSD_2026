@@ -1,8 +1,6 @@
 import sqlite3
-from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
-from itertools import chain
 from pathlib import Path
+from stat import S_ISREG
 from threading import Lock
 from uuid import UUID
 from weakref import WeakValueDictionary
@@ -10,12 +8,30 @@ from weakref import WeakValueDictionary
 from .. import storage
 from ..llm import ledger
 from ..messaging import repository
-from .models import DiagnosisRequest, DiagnosisResponse, Report
+from .models import DiagnosisRequest, DiagnosisResponse, PreparedIncident, Report
 from .service import diagnose
 
 
 def is_window(path: Path) -> bool:
-    return not path.is_symlink() and path.is_file()
+    try:
+        return S_ISREG(path.lstat().st_mode)
+    except FileNotFoundError:
+        # A missing mount must not turn every request into a permanent miss.
+        path.parent.stat()
+        return False
+
+
+def has_valid_window(cases: Path) -> bool:
+    for path in cases.glob("*.json"):
+        try:
+            if not is_window(path):
+                continue
+            case = PreparedIncident.model_validate_json(path.read_bytes())
+            if case.id == path.stem:
+                return True
+        except (OSError, ValueError):
+            continue
+    return False
 
 
 def parse_key(key: bytes | None) -> UUID | None:
@@ -31,19 +47,6 @@ class DiagnosisFacade:
         self.locks = WeakValueDictionary()
         self.guard = Lock()
         repository.initialize()
-
-    def handle_batch(
-        self, pool: ThreadPoolExecutor, records: list[tuple[bytes | None, bytes | None]]
-    ) -> list[DiagnosisResponse]:
-        groups = defaultdict(list)
-        for index, (key, _) in enumerate(records):
-            groups[parse_key(key)].append(index)
-
-        def process(indices):
-            return [(i, self.handle(*records[i])) for i in indices]
-
-        results = chain.from_iterable(pool.map(process, groups.values()))
-        return [reply for _, reply in sorted(results)]
 
     def handle(self, key: bytes | None, payload: bytes | None) -> DiagnosisResponse:
         request_id = parse_key(key)
@@ -71,7 +74,8 @@ class DiagnosisFacade:
                 return DiagnosisResponse.model_validate_json(row["response"])
 
             response = self._run(request, row["run"], created)
-            repository.save(response)
+            if response.error != "unavailable_window_or_storage":
+                repository.save(response)
             return response
 
     def _run(

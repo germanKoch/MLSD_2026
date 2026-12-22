@@ -1,7 +1,10 @@
 import os
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import closing, contextmanager
 
-from confluent_kafka import KafkaException, Producer
+from confluent_kafka import Consumer, KafkaException, Producer, TopicPartition
+
+from ..diagnosis.models import DiagnosisRequest, DiagnosisResponse
 
 BROKERS = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "127.0.0.1:9092")
 REQUESTS = "diagnosis.requests"
@@ -32,3 +35,44 @@ def publish(client: Producer, topic: str, records: Iterable[tuple[bytes | None, 
         raise TimeoutError("Kafka delivery timeout")
     if errors:
         raise KafkaException(errors[0])
+
+
+@contextmanager
+def response_consumer() -> Iterator[Consumer]:
+    """Capture explicit end offsets before sending, even for an instant replay."""
+    config = {
+        "bootstrap.servers": BROKERS,
+        "group.id": "diagnosis-reader",
+        "enable.auto.commit": False,
+        "auto.offset.reset": "error",
+    }
+    with closing(Consumer(config)) as consumer:
+        topics = consumer.list_topics(RESPONSES, timeout=10).topics
+        partitions = topics[RESPONSES].partitions
+        if not partitions:
+            raise RuntimeError(f"No partitions for {RESPONSES}")
+        offsets = []
+        for index in partitions:
+            partition = TopicPartition(RESPONSES, index)
+            _, end = consumer.get_watermark_offsets(partition, timeout=10)
+            offsets.append(TopicPartition(RESPONSES, index, end))
+        consumer.assign(offsets)
+        yield consumer
+
+
+def parse_response(
+    request: DiagnosisRequest, payload: bytes | None
+) -> DiagnosisResponse:
+    reply = DiagnosisResponse.model_validate_json(payload or b"")
+    report = reply.result
+    if (
+        reply.request_id != request.request_id
+        or (
+            report
+            and (report.id != request.incident_id or report.method != request.method)
+        )
+        or (reply.status == "completed" and (not report or reply.error))
+        or (reply.status == "failed" and not reply.error)
+    ):
+        raise ValueError("Unexpected response")
+    return reply

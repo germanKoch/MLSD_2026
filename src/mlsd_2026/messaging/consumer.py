@@ -1,11 +1,12 @@
 import logging
 import os
-from concurrent.futures import ThreadPoolExecutor
+from collections import defaultdict, deque
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from threading import Event
 
-from confluent_kafka import Consumer, KafkaException
+from confluent_kafka import Consumer, KafkaException, TopicPartition
 
-from ..diagnosis.facade import DiagnosisFacade
+from ..diagnosis.facade import DiagnosisFacade, parse_key
 from . import repository
 from .kafka import BROKERS, REQUESTS, RESPONSES, producer, publish
 
@@ -37,7 +38,7 @@ class Worker:
             try:
                 self.consume()
             except Exception:
-                logging.exception("Uncommitted Kafka batch, reconnecting")
+                logging.exception("Uncommitted Kafka requests, reconnecting")
                 self.stop.wait(2)
 
     def consume(self):
@@ -46,46 +47,95 @@ class Worker:
                 "bootstrap.servers": BROKERS,
                 "group.id": "incident-diagnosis",
                 "enable.auto.commit": False,
+                "enable.auto.offset.store": False,
                 "auto.offset.reset": "earliest",
                 "max.poll.interval.ms": 300000,
             }
         )
+        revoked = Event()
+
+        def revoke(*_):
+            self.assigned.clear()
+            revoked.set()
+
         try:
             consumer.subscribe(
                 [REQUESTS],
                 on_assign=lambda _, parts: (
                     self.assigned.set() if parts else self.assigned.clear()
                 ),
-                on_revoke=lambda *_: self.assigned.clear(),
+                on_revoke=revoke,
             )
             with ThreadPoolExecutor(max_workers=self.workers) as pool:
-                while not self.stop.is_set():
-                    first = consumer.poll(0.25)
-                    if first is None:
-                        continue
-                    messages = [first]
-                    if self.workers > 1:
-                        messages.extend(
-                            consumer.consume(self.workers - 1, timeout=0.005)
-                        )
-                    for message in messages:
-                        if message.error():
-                            raise KafkaException(message.error())
-                    replies = self.facade.handle_batch(
-                        pool, [(msg.key(), msg.value()) for msg in messages]
-                    )
-                    publish(
-                        self.output,
-                        RESPONSES,
-                        (
-                            (msg.key(), reply.payload())
-                            for msg, reply in zip(messages, replies)
-                        ),
-                    )
-                    repository.published(replies)
-                    for partition in consumer.commit(asynchronous=False):
-                        if partition.error:
-                            raise KafkaException(partition.error)
+                self.process(consumer, pool, revoked)
         finally:
             self.assigned.clear()
             consumer.close()
+
+    def process(self, consumer, pool, revoked: Event):
+        # Only the head of each UUID queue is eligible to run.
+        queues = defaultdict(deque)
+        running = {}
+        next_offsets = {}
+
+        def start(key):
+            msg = queues[key][0]
+            running[pool.submit(self.facade.handle, msg.key(), msg.value())] = key
+
+        while running or not self.stop.is_set():
+            free = self.workers - sum(map(len, queues.values()))
+            if free and not self.stop.is_set():
+                messages = [] if running else consumer.consume(1, timeout=0.25)
+                if (running or messages) and len(messages) < free:
+                    messages.extend(
+                        consumer.consume(free - len(messages), timeout=0.005)
+                    )
+                if revoked.is_set():
+                    # Let the new owner replay any uncommitted work.
+                    return
+                for msg in messages:
+                    if msg.error():
+                        raise KafkaException(msg.error())
+                    next_offsets[msg.partition()] = msg.offset() + 1
+                    key = parse_key(msg.key())
+                    queues[key].append(msg)
+                    if len(queues[key]) == 1:
+                        start(key)
+                free -= len(messages)
+
+            if not running:
+                continue
+            timeout = 0 if free and not self.stop.is_set() else None
+            done, _ = wait(running, timeout=timeout, return_when=FIRST_COMPLETED)
+            if not done:
+                continue
+            replies = {running.pop(task): task.result() for task in done}
+            publish(
+                self.output,
+                RESPONSES,
+                (
+                    (queues[key][0].key(), reply.payload())
+                    for key, reply in replies.items()
+                ),
+            )
+            repository.published(list(replies.values()))
+            for key in replies:
+                queues[key].popleft()
+                if queues[key]:
+                    start(key)
+                else:
+                    del queues[key]
+
+            # Never commit past a slower, unpublished message in the same partition.
+            safe = next_offsets.copy()
+            for queue in queues.values():
+                for msg in queue:
+                    part = msg.partition()
+                    safe[part] = min(safe[part], msg.offset())
+            offsets = [TopicPartition(REQUESTS, p, n) for p, n in safe.items()]
+            for partition in consumer.commit(offsets=offsets, asynchronous=False):
+                if partition.error:
+                    raise KafkaException(partition.error)
+            for part, offset in safe.items():
+                if offset == next_offsets[part]:
+                    del next_offsets[part]

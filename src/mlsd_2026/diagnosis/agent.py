@@ -8,6 +8,7 @@ import time
 from agents import Agent, ModelSettings, OpenAIChatCompletionsModel, RunConfig, Runner
 
 from ..llm import client
+from ..llm.ledger import SpendingLimit
 from .models import Diagnosis, Method, ModelIncident
 from .tools import MAX_TOOLS, IncidentTools, session
 
@@ -157,7 +158,7 @@ async def run_model(
         raise
     except Exception as exc:
         prediction = dict(
-            status="error",
+            status="over_limit" if isinstance(exc, SpendingLimit) else "error",
             error=str(exc) if isinstance(exc, InvalidReport) else type(exc).__name__,
             service=None,
             fault=None,
