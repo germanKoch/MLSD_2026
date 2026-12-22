@@ -1,4 +1,7 @@
 import sqlite3
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from itertools import chain
 from pathlib import Path
 from threading import Lock
 from uuid import UUID
@@ -15,6 +18,13 @@ def is_window(path: Path) -> bool:
     return not path.is_symlink() and path.is_file()
 
 
+def parse_key(key: bytes | None) -> UUID | None:
+    try:
+        return UUID((key or b"").decode())
+    except ValueError:
+        return None
+
+
 class DiagnosisFacade:
     def __init__(self, cases: Path):
         self.cases = cases
@@ -22,10 +32,22 @@ class DiagnosisFacade:
         self.guard = Lock()
         repository.initialize()
 
+    def handle_batch(
+        self, pool: ThreadPoolExecutor, records: list[tuple[bytes | None, bytes | None]]
+    ) -> list[DiagnosisResponse]:
+        groups = defaultdict(list)
+        for index, (key, _) in enumerate(records):
+            groups[parse_key(key)].append(index)
+
+        def process(indices):
+            return [(i, self.handle(*records[i])) for i in indices]
+
+        results = chain.from_iterable(pool.map(process, groups.values()))
+        return [reply for _, reply in sorted(results)]
+
     def handle(self, key: bytes | None, payload: bytes | None) -> DiagnosisResponse:
-        request_id = None
+        request_id = parse_key(key)
         try:
-            request_id = UUID((key or b"").decode())
             request = DiagnosisRequest.model_validate_json(payload or b"")
             if request_id != request.request_id:
                 raise ValueError("Mismatched request ID")

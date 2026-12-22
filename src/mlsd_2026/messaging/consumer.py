@@ -71,7 +71,9 @@ class Worker:
                     for message in messages:
                         if message.error():
                             raise KafkaException(message.error())
-                    replies = list(pool.map(self.process, messages))
+                    replies = self.facade.handle_batch(
+                        pool, [(msg.key(), msg.value()) for msg in messages]
+                    )
                     publish(
                         self.output,
                         RESPONSES,
@@ -87,6 +89,3 @@ class Worker:
         finally:
             self.assigned.clear()
             consumer.close()
-
-    def process(self, message):
-        return self.facade.handle(message.key(), message.value())

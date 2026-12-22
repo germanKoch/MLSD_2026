@@ -119,6 +119,40 @@ class FacadeTest(unittest.TestCase):
             run.assert_called_once()
         self.assertEqual(len({r.result.run for r in replies}), 1)
 
+    def test_batch_keeps_key_order_and_runs_distinct_keys_in_parallel(self):
+        first, other = uuid4(), uuid4()
+
+        def record(key, incident):
+            body = dict(request_id=str(key), incident_id=incident, method="B1")
+            return str(key).encode(), json.dumps(body).encode()
+
+        records = [
+            record(first, "ob-001"),
+            record(first, "ob-002"),
+            record(other, "ob-001"),
+            record(first.hex, "ob-001"),
+        ]
+        started = threading.Barrier(2, timeout=3)
+        handle = self.facade.handle
+
+        def synchronized(key, payload):
+            if (key, payload) in (records[0], records[2]):
+                started.wait()
+            return handle(key, payload)
+
+        with (
+            patch.object(self.facade, "handle", side_effect=synchronized),
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            original, conflict, independent, replay = self.facade.handle_batch(
+                pool, records
+            )
+
+        self.assertEqual(original.result.id, "ob-001")
+        self.assertEqual(conflict.error, "request_conflict")
+        self.assertEqual(independent.request_id, other)
+        self.assertEqual(replay, original)
+
     def test_independent_requests_run_in_parallel(self):
         started, release = threading.Event(), threading.Event()
 
