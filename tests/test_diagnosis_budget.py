@@ -10,13 +10,14 @@ from unittest.mock import patch
 
 import httpx2 as httpx
 
-from mlsd_2026 import diagnosis_api as api
+from mlsd_2026 import storage
+from mlsd_2026.llm import client, ledger
 
 
 class BudgetTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         folder = self.enterContext(tempfile.TemporaryDirectory())
-        self.enterContext(patch.object(api, "WORK", Path(folder)))
+        self.enterContext(patch.object(storage, "WORK", Path(folder)))
         self.enterContext(patch.dict(os.environ, OPENROUTER_API_KEY="offline"))
         self.usage = 0.93717124
         self.paid_calls = 0
@@ -31,15 +32,15 @@ class BudgetTest(unittest.IsolatedAsyncioTestCase):
             return await paid(request)
 
         return await self.enterAsyncContext(
-            api.Chat(name, transport=httpx.MockTransport(handler))
+            client.Chat(name, transport=httpx.MockTransport(handler))
         )
 
     async def ask(self, chat):
         return await chat.client.chat.completions.create(
-            model=api.MODEL,
+            model=client.MODEL,
             messages=[],
-            max_tokens=api.MAX_OUTPUT,
-            extra_body={"provider": api.PROVIDER},
+            max_tokens=client.MAX_OUTPUT,
+            extra_body={"provider": client.PROVIDER},
         )
 
     async def test_incomplete_charge_holds_reservation(self):
@@ -49,26 +50,41 @@ class BudgetTest(unittest.IsolatedAsyncioTestCase):
         chat = await self.open_chat("trial", interrupted)
         with self.assertRaises(TimeoutError):
             await self.ask(chat)
-        with self.assertRaises(api.BudgetError):
+        with self.assertRaises(ledger.BudgetError):
             await self.ask(chat)
         self.assertEqual(self.paid_calls, 1)
+        self.assertEqual(chat.call_count, 1)
         (call,) = chat.calls()
         self.assertIsNone(call["cost_usd"])
         self.assertGreater(call["reserved_usd"], 0)
 
+    async def test_deadline_during_reservation_does_not_send_or_charge(self):
+        chat = await self.open_chat("trial")
+        reserve = ledger.reserve
+
+        def delayed(*args):
+            call = reserve(*args)
+            chat.deadline = 0
+            return call
+
+        with patch.object(ledger, "reserve", delayed), self.assertRaises(TimeoutError):
+            await self.ask(chat)
+        self.assertEqual(self.paid_calls, 0)
+        self.assertEqual(chat.calls()[0]["cost_usd"], 0)
+
     async def test_local_and_remote_spending_and_per_case_limit(self):
         chat = await self.open_chat("trial")
-        with api.database() as db:
+        with ledger.database() as db:
             prior = db.execute("SELECT prior FROM budget").fetchone()[0]
-        self.assertEqual(api.ARCHIVED_SPEND, prior)
+        self.assertEqual(ledger.ARCHIVED_SPEND, prior)
         self.usage = 9.9999
         other = await self.open_chat("other")
-        with self.assertRaises(api.BudgetError):
+        with self.assertRaises(ledger.BudgetError):
             await self.ask(other)
         with (
-            patch.object(api, "PROJECT_CAP", 20 * api.NANO),
-            patch.object(api, "CASE_CAP", 10),
-            self.assertRaises(api.BudgetError),
+            patch.object(ledger, "PROJECT_CAP", 20 * ledger.NANO),
+            patch.object(ledger, "CASE_CAP", 10),
+            self.assertRaises(ledger.BudgetError),
         ):
             await self.ask(chat)
         self.assertEqual(self.paid_calls, 0)
@@ -80,10 +96,10 @@ class BudgetTest(unittest.IsolatedAsyncioTestCase):
             )
 
         chat = await self.open_chat("trial", wrong_provider)
-        with self.assertRaises(api.BudgetError):
+        with self.assertRaises(ledger.BudgetError):
             await self.ask(chat)
         other = await self.open_chat("other")
-        with self.assertRaises(api.BudgetError):
+        with self.assertRaises(ledger.BudgetError):
             await self.ask(other)
         self.assertEqual(self.paid_calls, 1)
         (call,) = chat.calls()
@@ -95,7 +111,7 @@ class BudgetTest(unittest.IsolatedAsyncioTestCase):
         reserved, release = asyncio.Event(), asyncio.Event()
 
         async def reply(request):
-            with api.database() as db:
+            with ledger.database() as db:
                 row = db.execute("SELECT * FROM calls").fetchone()
             self.assertEqual(row["status"], "reserved")
             self.assertEqual(row["request"], request.content.decode())
@@ -107,7 +123,7 @@ class BudgetTest(unittest.IsolatedAsyncioTestCase):
                     "id": "test",
                     "object": "chat.completion",
                     "created": 1,
-                    "model": api.MODEL,
+                    "model": client.MODEL,
                     "provider": "OpenAI",
                     "usage": {"cost": 0.001},
                     "choices": [
@@ -126,7 +142,7 @@ class BudgetTest(unittest.IsolatedAsyncioTestCase):
         first = asyncio.create_task(self.ask(chat))
         try:
             await asyncio.wait_for(reserved.wait(), timeout=3)
-            with self.assertRaises(api.BudgetError):
+            with self.assertRaises(ledger.BudgetError):
                 await self.ask(other)
         finally:
             release.set()
@@ -135,7 +151,7 @@ class BudgetTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.paid_calls, 1)
         (call,) = chat.calls()
         self.assertEqual(call["cost_usd"], 0.001)
-        with api.database() as db:
+        with ledger.database() as db:
             row = db.execute("SELECT request,response FROM calls").fetchone()
-        self.assertEqual(json.loads(row["request"])["model"], api.MODEL)
+        self.assertEqual(json.loads(row["request"])["model"], client.MODEL)
         self.assertEqual(json.loads(row["response"])["usage"]["cost"], 0.001)

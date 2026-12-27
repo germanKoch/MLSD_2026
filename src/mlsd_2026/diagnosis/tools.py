@@ -200,8 +200,8 @@ class IncidentTools(MCPServerStdio):
 async def session(case):
     with TemporaryDirectory() as directory:
         path = Path(directory) / "window.json"
-        keys = ("services", "ranking", "metrics", "logs", "traces", "graph")
-        path.write_text(json.dumps({key: case[key] for key in keys}), encoding="utf-8")
+        keys = {"services", "ranking", "metrics", "logs", "traces", "graph"}
+        path.write_text(case.model_dump_json(include=keys), encoding="utf-8")
         async with IncidentTools(path) as server:
             yield server
 
